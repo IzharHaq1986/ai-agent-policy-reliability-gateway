@@ -514,12 +514,15 @@ def test_scope_authority_revocation_committing_first_blocks_consumption(proof_da
 
 @pytest.mark.parametrize(  # Isolate start boundaries and the consumption prerequisite.
     "case_index,fault",  # Keep each fixed scenario and its injected boundary together.
-    [  # Preserve the four start cases and add one separate prerequisite failure.
+    [  # Preserve earlier cases and isolate three failed verification observations.
         (1, "none"),  # Keep the normal receiver-completion control.
         (2, "close_error"),  # Keep the real-close-then-error control.
         (3, "before_commit"),  # Fail after the actual INSERT, before any commit.
         (4, "commit_unknown"),  # Fail after real commit, before its wrapper returns.
         (5, "consumption_commit_unknown"),  # Stop before any start receiver entry.
+        (6, "verification_missing"),  # Acknowledged consumption, no reported pair.
+        (7, "verification_mismatch"),  # Report the wrong audit execution reference.
+        (8, "verification_unavailable"),  # Fail delivery of the reader observation.
     ],
     ids=[  # Expose the exact boundary if a parameter case fails in acceptance.
         "confirmed_start",  # Preserve the existing successful control name.
@@ -527,6 +530,9 @@ def test_scope_authority_revocation_committing_first_blocks_consumption(proof_da
         "start_insert_rollback",  # Real inserted start must disappear on rollback.
         "lost_start_commit_acknowledgement",  # Real committed start must remain saved.
         "lost_consumption_acknowledgement",  # Saved consumption cannot release a start.
+        "missing_consumption_verification",  # Empty evidence must block start delivery.
+        "mismatched_consumption_verification",  # Another audit attempt cannot match.
+        "unavailable_consumption_verification",  # Reader errors must block start.
     ],
 )
 def test_start_only_preserves_consumption_and_observes_close_outcome(
@@ -536,7 +542,7 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
     case_index,  # Derive deterministic references for one isolated fixture scenario.
     fault,  # Inject only the named boundary after the real operation succeeds.
 ):
-    """Gate real start delivery on consumption acknowledgement, without invocation."""
+    """Require acknowledged and independently verified consumption before start."""
     writer, reader = (
         proof_database  # Keep proof-role grants separate from audit grants.
     )
@@ -606,7 +612,7 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
                 connection.rollback()  # Cleanup cannot undo the already committed pair.
             else:  # Missing fault injection must fail rather than silently acknowledge.
                 pytest.fail("Expected lost consumption acknowledgement")  # Fixed error.
-        else:  # Preserve normally acknowledged consumption in all four start cases.
+        else:  # Verification faults still follow normally acknowledged consumption.
             assert competing_claim(connection, approval_id, execution_id) == 1  # Ack.
             consumption_acknowledged = True  # Set only after the normal helper return.
     original_consumption_failure = consumption_failure  # Retain identity across reads.
@@ -615,7 +621,88 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
     committed = [  # Verify both consumed references before start delivery.
         ("consumed", execution_id, execution_id, "consumed")  # One matching attempt.
     ]
-    assert observed(reader, approval_id) == committed  # Real independent proof reader.
+    verification_faults = {  # Fixed observation faults, distinct from commit failure.
+        "verification_missing",  # Deliver no matching pair to the gate.
+        "verification_mismatch",  # Deliver a different audit execution reference.
+        "verification_unavailable",  # Raise after a successful actual reader query.
+    }
+    verification_fault = fault in verification_faults  # Select only a declared fault.
+    blocked_prerequisite = (  # Derive expected start absence from the scenario itself.
+        fault == "consumption_commit_unknown" or verification_fault
+    )
+    original_reader = observed  # Keep a real reader outside the injected observation.
+    verification_observations = []  # Detect skipped injection and automatic read retry.
+    unavailable_error = psycopg.OperationalError(  # Preserve exact injected identity.
+        "synthetic consumption verification unavailable"  # No private connection data.
+    )
+
+    def verification_reader(actual_reader, actual_approval):
+        """Change only the observation sent to this test-owned verification gate."""
+        assert actual_reader == reader  # Use the expected independently checked role.
+        assert actual_approval == approval_id  # Never substitute another approval row.
+        assert (
+            original_reader(actual_reader, actual_approval) == committed
+        )  # Real pair.
+        verification_observations.append(
+            fault
+        )  # Count only after the real query passes.
+        if (
+            fault == "verification_missing"
+        ):  # Fabricate absence, not a database deletion.
+            return []  # The gate cannot verify consumption from this observation.
+        if (
+            fault == "verification_mismatch"
+        ):  # Corrupt only the delivered audit reference.
+            return [  # The actual committed references remain unchanged in PostgreSQL.
+                (
+                    "consumed",
+                    execution_id,
+                    SECOND_EXECUTION,
+                    "consumed",
+                )  # Wrong audit ID.
+            ]
+        assert fault == "verification_unavailable"  # Reject accidental use by controls.
+        raise unavailable_error  # Failure occurs at observation delivery, not commit.
+
+    consumption_verified = False  # A commit acknowledgement does not pass this check.
+    verification_failure = (
+        None  # Do not overwrite a distinct consumption or start error.
+    )
+    with (
+        monkeypatch.context() as injected_reader
+    ):  # Restore real reads before diagnosis.
+        if verification_fault:  # The five earlier cases retain actual reader behavior.
+            injected_reader.setitem(  # Fault only the gate's independent observation.
+                globals(),  # Preserve the real database contents and role privileges.
+                "observed",  # Use the existing reader boundary, not a new data store.
+                verification_reader,  # Perform real inspection before fabrication.
+            )
+        if consumption_acknowledged:  # Missing commit confirmation cannot be repaired.
+            try:  # Missing or mismatched evidence must stop before any start delivery.
+                assert observed(reader, approval_id) == committed  # Exact saved pair.
+            # Preserve only the declared observation fault as a blocked verification.
+            except (AssertionError, psycopg.OperationalError) as failure:
+                assert verification_fault  # Unexpected real verification failures fail.
+                verification_failure = failure  # Retain rejection separately from ack.
+            else:  # Only this attempt's successful complete comparison passes the gate.
+                consumption_verified = True  # Never set from later reconciliation.
+    expected_observations = [fault] if verification_fault else []  # No injected retry.
+    assert (
+        verification_observations == expected_observations
+    )  # Injection was exercised.
+    if fault == "verification_unavailable":  # Distinguish the intended reader error.
+        assert verification_failure is unavailable_error  # Preserve the original cause.
+    elif verification_fault:  # Both fabricated record failures use the existing assert.
+        assert type(verification_failure) is AssertionError  # Require actual rejection.
+    else:  # Earlier controls must not acquire a new swallowed verification failure.
+        assert verification_failure is None  # Missing confirmation is a separate error.
+    assert consumption_verified is (not blocked_prerequisite)  # No ack-only shortcut.
+    original_verification_failure = (
+        verification_failure  # Retain identity across reads.
+    )
+    assert (
+        observed(reader, approval_id) == committed
+    )  # Reconciliation only, not release.
     start = build_execution_event(  # Build checked start intent.
         event_id=start_id,  # Keep the original event identity even after close failure.
         execution_id=str(execution_id),  # Match consumption's UUID using event text.
@@ -671,6 +758,9 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
             "before_commit": "synthetic start failure before commit",  # Rollback case.
             "commit_unknown": "synthetic lost start commit acknowledgement",  # Saved.
             "consumption_commit_unknown": "unused synthetic start failure",  # No start.
+            "verification_missing": "unused synthetic start failure",  # No start.
+            "verification_mismatch": "unused synthetic start failure",  # No start.
+            "verification_unavailable": "unused synthetic start failure",  # No start.
         }[fault]  # The parameter list fixes the start fault or blocked prerequisite.
     )
 
@@ -734,7 +824,7 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
             "connect",  # Intercept connection creation without replacing the receiver.
             observed_connect,  # Delegate all persistence to the real connection.
         )
-        if consumption_acknowledged:  # Lost confirmation blocks the receiver itself.
+        if consumption_acknowledged and consumption_verified:  # Two separate gates.
             try:  # No retry or reconciliation is allowed inside this delivery attempt.
                 acknowledgement = observed_start(start)  # Enter real delivery once.
             except psycopg.OperationalError as failure:  # Keep start failure distinct.
@@ -746,8 +836,8 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
                 start_acknowledged = (
                     True  # Never set this flag from an independent read.
                 )
-    expected_phases = []  # Lost consumption confirmation permits no start operations.
-    if fault != "consumption_commit_unknown":  # Preserve all four delivery sequences.
+    expected_phases = []  # Blocked prerequisites forbid start operations.
+    if not blocked_prerequisite:  # Preserve all four actual delivery sequences.
         expected_phases = [  # Derive the required order from the fixed scenario only.
             "connection_opening",  # One real start connection attempt.
             "start_insert_returned",  # Delivery faults follow an actual INSERT.
@@ -762,16 +852,16 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
         fault == "none"
     )  # Only normal completion acknowledges.
     expected_failure = (  # A blocked prerequisite must not manufacture a start error.
-        None if fault in {"none", "consumption_commit_unknown"} else injected_failure
+        None if fault == "none" or blocked_prerequisite else injected_failure
     )
     assert caught_failure is expected_failure  # Do not replace the original error.
     expected_entries = (  # Derive entry count from the fixed scenario.
-        [] if fault == "consumption_commit_unknown" else [start_id]
+        [] if blocked_prerequisite else [start_id]
     )
-    assert receiver_entries == expected_entries  # Zero if consumption was unconfirmed.
+    assert receiver_entries == expected_entries  # Zero on either failed prerequisite.
     assert simulator_calls == []  # Start alone cannot authorize invocation.
     saved_starts = (  # No start for rollback or a blocked consumption prerequisite.
-        [] if fault in {"before_commit", "consumption_commit_unknown"} else [start]
+        [] if fault == "before_commit" or blocked_prerequisite else [start]
     )
     inspect_context(saved_starts)  # Inspect real persistence outside the wrapper.
     with proof_connection(writer) as later_writer:  # Probe reuse without recovery.
@@ -784,6 +874,11 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
     assert consumption_acknowledged is (fault != "consumption_commit_unknown")
     # Independent inspection cannot convert the original consumption error to success.
     assert consumption_failure is original_consumption_failure  # Preserve the cause.
+    assert consumption_verified is (
+        not blocked_prerequisite
+    )  # No diagnostic promotion.
+    assert verification_failure is original_verification_failure  # Keep its rejection.
+    assert verification_observations == expected_observations  # No injected retry.
     if fault == "consumption_commit_unknown":  # Keep the original failure observable.
         assert consumption_failure is not None  # A silent stop is not fault evidence.
         assert str(consumption_failure) == "synthetic lost commit acknowledgement"
