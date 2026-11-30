@@ -512,19 +512,21 @@ def test_scope_authority_revocation_committing_first_blocks_consumption(proof_da
     assert observed(reader, REVOKED_SCOPE_APPROVAL) == [("approved", None, None, None)]
 
 
-@pytest.mark.parametrize(  # Isolate each start boundary with its own seeded approval.
+@pytest.mark.parametrize(  # Isolate start boundaries and the consumption prerequisite.
     "case_index,fault",  # Keep each fixed scenario and its injected boundary together.
-    [  # Preserve the original two scenarios and add two independent failure records.
+    [  # Preserve the four start cases and add one separate prerequisite failure.
         (1, "none"),  # Keep the normal receiver-completion control.
         (2, "close_error"),  # Keep the real-close-then-error control.
         (3, "before_commit"),  # Fail after the actual INSERT, before any commit.
         (4, "commit_unknown"),  # Fail after real commit, before its wrapper returns.
+        (5, "consumption_commit_unknown"),  # Stop before any start receiver entry.
     ],
     ids=[  # Expose the exact boundary if a parameter case fails in acceptance.
         "confirmed_start",  # Preserve the existing successful control name.
         "post_commit_close_error",  # Preserve the existing close-error case name.
         "start_insert_rollback",  # Real inserted start must disappear on rollback.
         "lost_start_commit_acknowledgement",  # Real committed start must remain saved.
+        "lost_consumption_acknowledgement",  # Saved consumption cannot release a start.
     ],
 )
 def test_start_only_preserves_consumption_and_observes_close_outcome(
@@ -534,7 +536,7 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
     case_index,  # Derive deterministic references for one isolated fixture scenario.
     fault,  # Inject only the named boundary after the real operation succeeds.
 ):
-    """Persist real start intent but never invoke from this start-only proof."""
+    """Gate real start delivery on consumption acknowledgement, without invocation."""
     writer, reader = (
         proof_database  # Keep proof-role grants separate from audit grants.
     )
@@ -588,10 +590,28 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
     )
     assert create_postgresql_binding_receiver(audit_writer)(policy, binding) is None
     # The pair receiver must acknowledge commit and close before consumption begins.
+    consumption_acknowledged = (
+        False  # Independent saved rows cannot acknowledge a call.
+    )
+    consumption_failure = None  # Keep consumption failure separate from start failure.
     with proof_connection(writer) as connection:  # Consume through existing test SQL.
-        assert (
-            competing_claim(connection, approval_id, execution_id) == 1
-        )  # Normal ack.
+        if fault == "consumption_commit_unknown":  # Inject only the new prerequisite.
+            assert claim(connection, approval_id, execution_id) == 1  # Existing update.
+            write_event(connection, approval_id, execution_id)  # Same real transaction.
+            try:  # The existing helper commits, then reports lost confirmation.
+                commit_with_lost_acknowledgement(connection)  # Never retry this call.
+            except psycopg.OperationalError as failure:  # Retain the original failure.
+                assert str(failure) == "synthetic lost commit acknowledgement"  # Fault.
+                consumption_failure = failure  # Do not turn a saved claim into success.
+                connection.rollback()  # Cleanup cannot undo the already committed pair.
+            else:  # Missing fault injection must fail rather than silently acknowledge.
+                pytest.fail("Expected lost consumption acknowledgement")  # Fixed error.
+        else:  # Preserve normally acknowledged consumption in all four start cases.
+            assert competing_claim(connection, approval_id, execution_id) == 1  # Ack.
+            consumption_acknowledged = True  # Set only after the normal helper return.
+    original_consumption_failure = consumption_failure  # Retain identity across reads.
+    assert consumption_acknowledged is (fault != "consumption_commit_unknown")
+    # This expected status depends on normal completion, never later database evidence.
     committed = [  # Verify both consumed references before start delivery.
         ("consumed", execution_id, execution_id, "consumed")  # One matching attempt.
     ]
@@ -636,13 +656,22 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
     real_connect = psycopg.connect  # Retain real PostgreSQL access before injection.
     phases = []  # Distinguish real insert, commit, rollback, and close boundaries.
     receiver_entries = []  # Detect retries independently of returned status flags.
+
+    def observed_start(event):
+        """Count real start-receiver entry without replacing its persistence code."""
+        receiver_entries.append(
+            event["event_id"]
+        )  # Count even a failing delivery call.
+        return receiver(event)  # Retain the actual configured execution receiver.
+
     injected_failure = psycopg.OperationalError(  # Preserve the exact error object.
         {  # Fixed messages never contain credentials, SQL results, or private paths.
             "none": "unused synthetic start failure",  # Never raised by the control.
             "close_error": "synthetic post-commit close failure",  # Retain old fault.
             "before_commit": "synthetic start failure before commit",  # Rollback case.
             "commit_unknown": "synthetic lost start commit acknowledgement",  # Saved.
-        }[fault]  # The parameter list limits selection to these four test scenarios.
+            "consumption_commit_unknown": "unused synthetic start failure",  # No start.
+        }[fault]  # The parameter list fixes the start fault or blocked prerequisite.
     )
 
     class ObservedConnection:
@@ -700,39 +729,50 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
     start_acknowledged = False  # Saved state alone can never set acknowledgement.
     caught_failure = None  # Retain the original error without changing its meaning.
     with monkeypatch.context() as injected:  # Restore real connect before inspection.
-        injected.setattr(  # The scope contains exactly one start receiver call.
+        injected.setattr(  # Observe only the gated start connection path.
             start_module.psycopg,  # Patch the driver's shared module only temporarily.
             "connect",  # Intercept connection creation without replacing the receiver.
             observed_connect,  # Delegate all persistence to the real connection.
         )
-        receiver_entries.append(start_id)  # Count the attempt before entering delivery.
-        try:  # No retry or reconciliation is allowed inside this delivery attempt.
-            acknowledgement = receiver(start)  # Execute the real start write once.
-        except psycopg.OperationalError as failure:  # Preserve unacknowledged delivery.
-            assert fault != "none"  # Any database error in the success control fails.
-            assert failure is injected_failure  # Reject unrelated or earlier DB errors.
-            caught_failure = failure  # Retain failure identity across reconciliation.
-        else:  # Only normal completion, including close, can acknowledge delivery.
-            assert acknowledgement is None  # Require the receiver's documented result.
-            start_acknowledged = True  # Never set this flag from an independent read.
-    expected_phases = [  # Derive the required order from the fixed scenario only.
-        "connection_opening",  # One real connection attempt.
-        "start_insert_returned",  # Every fault follows an actual successful INSERT.
-    ]
-    if fault != "before_commit":  # The rollback case must never reach real commit.
-        expected_phases.append("commit_returned")  # Require commit in the other cases.
-    if fault in {"before_commit", "commit_unknown"}:  # Existing receiver cleanup path.
-        expected_phases.append("rollback_returned")  # Verify real cleanup completed.
-    expected_phases.append("close_returned")  # Close the real connection in every case.
+        if consumption_acknowledged:  # Lost confirmation blocks the receiver itself.
+            try:  # No retry or reconciliation is allowed inside this delivery attempt.
+                acknowledgement = observed_start(start)  # Enter real delivery once.
+            except psycopg.OperationalError as failure:  # Keep start failure distinct.
+                assert fault != "none"  # A database error in the success control fails.
+                assert failure is injected_failure  # Reject unrelated driver errors.
+                caught_failure = failure  # Retain the start failure across later reads.
+            else:  # Only normal receiver completion through close acknowledges a start.
+                assert acknowledgement is None  # Require the documented success value.
+                start_acknowledged = (
+                    True  # Never set this flag from an independent read.
+                )
+    expected_phases = []  # Lost consumption confirmation permits no start operations.
+    if fault != "consumption_commit_unknown":  # Preserve all four delivery sequences.
+        expected_phases = [  # Derive the required order from the fixed scenario only.
+            "connection_opening",  # One real start connection attempt.
+            "start_insert_returned",  # Delivery faults follow an actual INSERT.
+        ]
+        if fault != "before_commit":  # The rollback case never reaches real commit.
+            expected_phases.append("commit_returned")  # Commit in the other cases.
+        if fault in {"before_commit", "commit_unknown"}:  # Existing cleanup path.
+            expected_phases.append("rollback_returned")  # Real rollback completed.
+        expected_phases.append("close_returned")  # Close each opened start connection.
     assert phases == expected_phases  # Reject missing phases, extra calls, and retries.
     assert start_acknowledged is (
         fault == "none"
     )  # Only normal completion acknowledges.
-    expected_failure = None if fault == "none" else injected_failure  # Preserve cause.
+    expected_failure = (  # A blocked prerequisite must not manufacture a start error.
+        None if fault in {"none", "consumption_commit_unknown"} else injected_failure
+    )
     assert caught_failure is expected_failure  # Do not replace the original error.
-    assert receiver_entries == [start_id]  # One start delivery attempt in every case.
+    expected_entries = (  # Derive entry count from the fixed scenario.
+        [] if fault == "consumption_commit_unknown" else [start_id]
+    )
+    assert receiver_entries == expected_entries  # Zero if consumption was unconfirmed.
     assert simulator_calls == []  # Start alone cannot authorize invocation.
-    saved_starts = [] if fault == "before_commit" else [start]  # Rollback versus saved.
+    saved_starts = (  # No start for rollback or a blocked consumption prerequisite.
+        [] if fault in {"before_commit", "consumption_commit_unknown"} else [start]
+    )
     inspect_context(saved_starts)  # Inspect real persistence outside the wrapper.
     with proof_connection(writer) as later_writer:  # Probe reuse without recovery.
         assert claim(later_writer, approval_id, SECOND_EXECUTION) == 0  # Still spent.
@@ -740,5 +780,12 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
     assert start_acknowledged is (fault == "none")  # Inspection cannot acknowledge.
     assert caught_failure is expected_failure  # Retain the original error after reads.
     assert phases == expected_phases  # No retry or write is hidden in reconciliation.
-    assert receiver_entries == [start_id]  # No new start write during reconciliation.
+    assert receiver_entries == expected_entries  # No new start during reconciliation.
+    assert consumption_acknowledged is (fault != "consumption_commit_unknown")
+    # Independent inspection cannot convert the original consumption error to success.
+    assert consumption_failure is original_consumption_failure  # Preserve the cause.
+    if fault == "consumption_commit_unknown":  # Keep the original failure observable.
+        assert consumption_failure is not None  # A silent stop is not fault evidence.
+        assert str(consumption_failure) == "synthetic lost commit acknowledgement"
+        # The fixed message belongs to the existing real-commit fault helper.
     assert simulator_calls == []  # End the start-only proof without any handover.
