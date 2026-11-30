@@ -69,7 +69,7 @@ query separately when diagnosing a failure.
 
 ## Implemented start-only cases
 
-Five disposable parameter cases compose the existing policy,
+Eight disposable parameter cases compose the existing policy,
 binding, consumption, and start-persistence components. They stop after inspecting
 start intent. They do not call the simulator executor or implement a runtime
 approval controller. The earlier consumption-to-simulator tests above retain
@@ -81,8 +81,10 @@ real policy. The existing binding receiver must return normally after saving
 the policy and request binding before consumption begins. The consumption
 helper then commits normally in the four start-delivery cases, and the independent
 proof reader checks its pair before the real execution receiver is called once
-with the matching start event. The fifth case deliberately loses consumption
-confirmation and must never enter the start receiver.
+with the matching start event. One prerequisite case deliberately loses
+consumption confirmation. Three more acknowledge consumption normally but fail
+independent verification. None of these four prerequisite cases may enter the
+start receiver.
 
 | Case | Receiver delivery | Independently inspected evidence | Simulator calls |
 | --- | --- | --- | --- |
@@ -91,12 +93,16 @@ confirmation and must never enter the start receiver.
 | Start INSERT rolled back | The real INSERT returns, then an injected error stops delivery before commit; real rollback and close finish; unacknowledged | Policy, binding, and consumed pair remain committed; no start or terminal event | Zero |
 | Start commit confirmation lost | Real INSERT and commit return internally, then the wrapper raises before returning commit confirmation to the receiver; cleanup rollback and close finish; unacknowledged | Policy, binding, consumed pair, and original start remain saved; no terminal event | Zero |
 | Consumption commit confirmation lost | The existing consumption helper commits and raises its fixed confirmation-loss error; consumption remains unacknowledged; no start delivery is attempted | Policy, binding, and consumed pair remain committed; no start or terminal event | Zero |
+| Missing consumption verification | Consumption is acknowledged, but the gate receives an empty result; verification fails; no start delivery | The real consumed pair remains saved; no start or terminal event | Zero |
+| Mismatched consumption verification | Consumption is acknowledged, but the reported audit execution ID differs; verification fails; no start delivery | The real matching consumed pair remains unchanged; no start or terminal event | Zero |
+| Unavailable consumption verification | Consumption is acknowledged, but delivery of the reader observation raises a fixed error; verification fails; no start delivery | The real consumed pair remains saved; no start or terminal event | Zero |
 
-The new prerequisite case reuses `commit_with_lost_acknowledgement` after the
+The lost-consumption case reuses `commit_with_lost_acknowledgement` after the
 actual consumption claim and event insert. It retains the original exception
 and leaves consumption acknowledgement false. The test-owned delivery branch
-requires normal consumption acknowledgement; it does not derive that flag from
-a later read. An entry observer delegates to the real start receiver only when
+requires normal consumption acknowledgement and successful independent
+verification; it does not derive either flag from a later reconciliation read.
+An entry observer delegates to the real start receiver only when
 the branch is entered. The lost-consumption case requires both zero receiver
 entries and an empty start-connection phase list, independently of its status
 flags. Constructing a candidate event or configuring a receiver opens no start
@@ -110,10 +116,29 @@ zero start-connection operations, and zero simulator calls. This extends the
 test-owned sequence; the production execution receiver still does not check
 approval consumption.
 
+The three new verification cases keep `consumption_acknowledged` true and
+`consumption_verified` false. A normally acknowledged commit and a successful
+verification are separate facts. The test uses the existing real reader before
+fabricating an empty result, changing only the delivered audit execution ID, or
+raising the fixed observation error. The saved records are never changed to
+manufacture a failure. Exactly one injected observation is required per case;
+an earlier setup failure, skipped injection, or automatic retry fails the proof.
+
+Missing and mismatched evidence must produce the matching-pair assertion's
+rejection. Unavailable evidence must retain the exact injected error object.
+The test restores the real reader before reconciliation and keeps the original
+verification rejection separate from consumption and start-delivery errors.
+All three cases require zero receiver entries, an empty start-connection phase
+list, no start or terminal event, zero simulator calls, and a zero-row reuse
+claim. Reconciliation preserves the successful commit acknowledgement but cannot
+promote failed verification or retry the stopped attempt. These injected
+observations do not reproduce replication lag, network failure, or identity
+compromise, and test only the specific delivered audit-ID mismatch shown here.
+
 The scoped connection wrapper forwards isolation settings and SQL to the actual
 PostgreSQL connection. Each of the four start-delivery cases requires one
 connection attempt and an actual successful start INSERT. The expected phase
-list for the blocked consumption prerequisite is empty. The delivery phase list
+list for each blocked consumption prerequisite is empty. The delivery phase list
 distinguishes commit, rollback, and close. The original exception object is retained for each
 start-delivery fault. Opened start connections check actual driver close state;
 cleanup rollback must return with the connection's transaction status idle.
@@ -135,21 +160,22 @@ It compares complete saved audit rows with the checked events and binding,
 and checks the consumed pair through the separate proof reader. A later claim
 changes zero rows. Repeated inspection preserves all records, the original
 acknowledgement status, error identity, and start delivery count (one in each
-delivery case and zero for the blocked prerequisite); it does not retry delivery
+delivery case and zero for each blocked prerequisite); it does not retry delivery
 or resume dispatch. A scenario-local observer of the real fixed simulator entry
-remains empty throughout all five cases.
+remains empty throughout all eight cases.
 
 The occurrence times are fixed synthetic values. Reference correlation is owned
 by the test; no database-enforced approval/request link or verified human
-identity is added. These five cases cover the normal control, post-commit close
+identity is added. These eight cases cover the normal control, post-commit close
 error, confirmed start rollback, lost start-commit confirmation, and lost
-consumption confirmation before start delivery. Other consumption or verification
-failures before start, and cross-context rejection, remain outside this coverage.
+consumption confirmation before start delivery, and missing, mismatched, or
+unavailable independent consumption verification. Other consumption failures
+before start and cross-context rejection remain outside this coverage.
 
 ## Start-audit proof contract
 
 The following contract retains requirements for the broader disposable proof.
-The five cases above are implemented; other cases remain future acceptance
+The eight cases above are implemented; other cases remain future acceptance
 requirements. This contract does not enable runtime approval or invocation.
 
 ### Intent, not handover
@@ -227,15 +253,17 @@ validated results and terminal audit handling after invocation.
 ### Future cases and required evidence
 
 The following are contract requirements. Normal start, post-commit close error,
-confirmed start rollback, lost start-commit confirmation, and the lost-consumption
-prerequisite are implemented. Other consumption or verification failures and
-cross-context rejection remain proposed start-only tests, not executed evidence:
+confirmed start rollback, lost start-commit confirmation, the lost-consumption
+prerequisite, and the three independent verification faults are implemented.
+Other consumption failures and cross-context rejection remain proposed
+start-only tests, not executed evidence:
 
 | Case | Start evidence | Required handling |
 | --- | --- | --- |
 | Normally acknowledged start | Exactly one matching start independently visible with the expected policy binding and execution reference | Successful start-only control; no simulator call |
 | Consumption commits but confirmation is lost | Zero start receiver entries and start-connection operations; no start or terminal event | Preserve the consumed pair and original error; reconciliation cannot release a start |
-| Other consumption or verification failure before start (proposed) | Start receiver call count is zero; no start for that scenario | Preserve any committed consumption; stop without invocation |
+| Missing, mismatched audit ID, or unavailable consumption verification | Normally acknowledged consumption; zero start entries and connection operations; no start or terminal event | Keep verification failed and preserve the actual consumed pair; no retry or resume |
+| Other consumption failure before start (proposed) | Start receiver call count is zero; no start for that scenario | Preserve any committed consumption; stop without invocation |
 | Scenario execution references disagree | No start write for the mismatched scenario | Reject before receiver delivery; preserve saved evidence |
 | Start transaction fails and rollback is confirmed | No start for the failed attempt; consumption and its event remain committed | Stop without invocation; do not restore approval availability |
 | Start commits, then confirmation is lost | Original start independently visible; consumption and its event remain committed | Preserve original failure and identities; no invocation, retry, or automatic resume |
