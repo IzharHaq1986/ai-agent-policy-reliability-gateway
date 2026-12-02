@@ -186,11 +186,40 @@ unavailable independent consumption verification, plus candidate start execution
 mismatch. Other consumption failures
 before start and broader cross-context rejection remain outside this coverage.
 
+## Consumption audit rollback blocks start
+
+A separate tenth start-only scenario uses its own seeded approval and keeps the
+nine cases above unchanged. The binding receiver first acknowledges the real
+policy/binding commit. The actual consumption UPDATE then changes one row, but
+the following audit INSERT violates `proof_consumption_event_type` in that same
+transaction. The test retains the real `CheckViolation`, verifies the named
+constraint and aborted transaction status, explicitly rolls back, and requires
+an idle transaction before independent inspection. The consumption commit and
+acknowledgement branch must never be reached.
+
+The proof reader must observe `approved` with no execution reference and no
+consumption audit event, before and after the stopped start path. This approval
+is unused because consumption never committed; it is not a spent approval being
+restored. The test makes no later claim and does not establish a retry policy.
+This differs from lost commit confirmation, where real committed consumption
+remains spent even though acknowledgement is absent.
+
+The existing real start receiver is placed behind the test-owned acknowledgement
+and matching-consumption verification gates. Separate entry and connection observers must remain empty. Independent
+audit-reader queries require the original policy and binding to remain intact
+and no start or terminal event for the attempted execution. Actual simulator
+entries stay at zero. Read-only reconciliation preserves the original SQL
+failure and false acknowledgement without retry, replacement, or resume.
+
+This is synthetic PostgreSQL integration coverage of a failed prerequisite,
+not a production transaction controller, real human approval, or a guarantee
+about all database or network failures.
+
 ## Start-audit proof contract
 
 The following contract retains requirements for the broader disposable proof.
-The nine cases above are implemented; other cases remain future acceptance
-requirements. This contract does not enable runtime approval or invocation.
+The nine parameter cases and the separate audit-rollback case are implemented;
+other cases remain future acceptance requirements. This contract does not enable runtime approval or invocation.
 
 ### Intent, not handover
 
@@ -269,6 +298,7 @@ validated results and terminal audit handling after invocation.
 The following are contract requirements. Normal start, post-commit close error,
 confirmed start rollback, lost start-commit confirmation, the lost-consumption
 prerequisite, the three independent verification faults, and start execution-ID mismatch are implemented.
+Consumption-audit rollback before start is also implemented in the separate case.
 Other consumption failures and broader cross-context rejection remain proposed
 start-only tests, not executed evidence:
 
@@ -277,6 +307,7 @@ start-only tests, not executed evidence:
 | Normally acknowledged start | Exactly one matching start independently visible with the expected policy binding and execution reference | Successful start-only control; no simulator call |
 | Consumption commits but confirmation is lost | Zero start receiver entries and start-connection operations; no start or terminal event | Preserve the consumed pair and original error; reconciliation cannot release a start |
 | Missing, mismatched audit ID, or unavailable consumption verification | Normally acknowledged consumption; zero start entries and connection operations; no start or terminal event | Keep verification failed and preserve the actual consumed pair; no retry or resume |
+| Consumption audit INSERT rejected and rolled back | Approval remains approved without consumption references or event; original policy/binding remains saved; no start or terminal event | Keep acknowledgement false; zero start entries, connection operations, and simulator calls; no retry |
 | Other consumption failure before start (proposed) | Start receiver call count is zero; no start for that scenario | Preserve any committed consumption; stop without invocation |
 | Candidate start execution reference differs | Confirmed, verified consumption; zero receiver entries or connection operations; no events under either execution ID | Preserve the reference rejection and saved consumed pair; no replacement or resume |
 | Start transaction fails and rollback is confirmed | No start for the failed attempt; consumption and its event remain committed | Stop without invocation; do not restore approval availability |
@@ -286,7 +317,7 @@ start-only tests, not executed evidence:
 Use separate disposable scenario identities and record actual receiver entries
 and actual simulator entries independently of returned status labels. Failed
 start persistence must not roll back the previously committed consumption.
-Every post-consumption case must retain the matching consumed pair and reject
+Every case with committed consumption must retain the matching consumed pair and reject
 a later reuse claim. Do not delete a saved start to manufacture rollback evidence
 or substitute a new event or execution ID after an ambiguous outcome.
 
