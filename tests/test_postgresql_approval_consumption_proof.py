@@ -523,6 +523,10 @@ def test_scope_authority_revocation_committing_first_blocks_consumption(proof_da
         (6, "verification_missing"),  # Acknowledged consumption, no reported pair.
         (7, "verification_mismatch"),  # Report the wrong audit execution reference.
         (8, "verification_unavailable"),  # Fail delivery of the reader observation.
+        (
+            9,
+            "start_reference_mismatch",
+        ),  # Verified consumption cannot start another ID.
     ],
     ids=[  # Expose the exact boundary if a parameter case fails in acceptance.
         "confirmed_start",  # Preserve the existing successful control name.
@@ -533,6 +537,7 @@ def test_scope_authority_revocation_committing_first_blocks_consumption(proof_da
         "missing_consumption_verification",  # Empty evidence must block start delivery.
         "mismatched_consumption_verification",  # Another audit attempt cannot match.
         "unavailable_consumption_verification",  # Reader errors must block start.
+        "mismatched_start_execution_reference",  # Reject before receiver entry.
     ],
 )
 def test_start_only_preserves_consumption_and_observes_close_outcome(
@@ -671,7 +676,7 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
     with (
         monkeypatch.context() as injected_reader
     ):  # Restore real reads before diagnosis.
-        if verification_fault:  # The five earlier cases retain actual reader behavior.
+        if verification_fault:  # All other cases retain actual reader behavior.
             injected_reader.setitem(  # Fault only the gate's independent observation.
                 globals(),  # Preserve the real database contents and role privileges.
                 "observed",  # Use the existing reader boundary, not a new data store.
@@ -705,7 +710,9 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
     )  # Reconciliation only, not release.
     start = build_execution_event(  # Build checked start intent.
         event_id=start_id,  # Keep the original event identity even after close failure.
-        execution_id=str(execution_id),  # Match consumption's UUID using event text.
+        execution_id=str(  # Keep a valid UUID while isolating a different attempt.
+            SECOND_EXECUTION if fault == "start_reference_mismatch" else execution_id
+        ),
         policy_event_id=policy_id,  # Require the acknowledged policy-binding context.
         occurred_at="2026-01-01T00:00:01Z",  # Not trusted UTC proof.
         principal_id=snapshot.principal_id,  # Match the bound caller context.
@@ -714,6 +721,28 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
         status="started",  # Record intent without inventing a terminal outcome.
         reason_code="SIMULATION_STARTED",  # Use the existing start-event reason.
     )
+
+    reference_verified = False  # Start identity needs its own pre-delivery comparison.
+    reference_failure = None  # Keep reference rejection distinct from other failures.
+    if consumption_acknowledged and consumption_verified:  # Preserve prior gates.
+        try:  # Compare with the active attempt, never with the candidate itself.
+            assert start["execution_id"] == str(
+                execution_id
+            )  # Exact attempt reference.
+        except AssertionError as failure:  # Record only the intended mismatch.
+            assert fault == "start_reference_mismatch"  # Unexpected mismatch fails.
+            reference_failure = failure  # Preserve the actual comparison rejection.
+        else:  # Only the exact active execution may enter start delivery.
+            reference_verified = True  # Reconciliation must never promote this flag.
+    reference_mismatch = fault == "start_reference_mismatch"  # Expected scenario only.
+    assert reference_verified is (
+        not blocked_prerequisite and not reference_mismatch
+    )  # Preserve the separate reference gate outcome.
+    assert (
+        type(reference_failure) is AssertionError
+    ) is reference_mismatch  # Rejected.
+    original_reference_failure = reference_failure  # Retain rejection across reads.
+    blocked_start = blocked_prerequisite or reference_mismatch  # Expected no delivery.
 
     def inspect_context(expected_starts):
         """Inspect real committed rows outside the injected connection boundary."""
@@ -733,6 +762,17 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
                 "SELECT * FROM gateway_audit.execution_events WHERE execution_id = %s",
                 (str(execution_id),),  # Detect unexpected terminal or duplicate events.
             ).fetchall()
+            if reference_mismatch:  # Inspect the wrong candidate ID independently too.
+                assert (
+                    connection.execute(  # Reject any start or terminal on that ID.
+                        "SELECT * FROM gateway_audit.execution_events "  # All statuses.
+                        "WHERE execution_id = %s",  # Check the rejected candidate ID.
+                        (
+                            start["execution_id"],
+                        ),  # The rejected candidate is not repaired.
+                    ).fetchall()
+                    == []
+                )  # No event may be persisted for either attempt.
         assert policies == [policy]  # Real policy context remains exactly as captured.
         assert bindings == [binding]  # Match the exact captured item.
         assert starts == expected_starts  # Reject wrong, missing, or terminal events.
@@ -761,6 +801,7 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
             "verification_missing": "unused synthetic start failure",  # No start.
             "verification_mismatch": "unused synthetic start failure",  # No start.
             "verification_unavailable": "unused synthetic start failure",  # No start.
+            "start_reference_mismatch": "unused synthetic start failure",  # No entry.
         }[fault]  # The parameter list fixes the start fault or blocked prerequisite.
     )
 
@@ -824,7 +865,9 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
             "connect",  # Intercept connection creation without replacing the receiver.
             observed_connect,  # Delegate all persistence to the real connection.
         )
-        if consumption_acknowledged and consumption_verified:  # Two separate gates.
+        if (  # Every pre-delivery check must pass on this attempt.
+            consumption_acknowledged and consumption_verified and reference_verified
+        ):
             try:  # No retry or reconciliation is allowed inside this delivery attempt.
                 acknowledgement = observed_start(start)  # Enter real delivery once.
             except psycopg.OperationalError as failure:  # Keep start failure distinct.
@@ -837,7 +880,7 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
                     True  # Never set this flag from an independent read.
                 )
     expected_phases = []  # Blocked prerequisites forbid start operations.
-    if not blocked_prerequisite:  # Preserve all four actual delivery sequences.
+    if not blocked_start:  # Preserve all four actual delivery sequences.
         expected_phases = [  # Derive the required order from the fixed scenario only.
             "connection_opening",  # One real start connection attempt.
             "start_insert_returned",  # Delivery faults follow an actual INSERT.
@@ -852,16 +895,16 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
         fault == "none"
     )  # Only normal completion acknowledges.
     expected_failure = (  # A blocked prerequisite must not manufacture a start error.
-        None if fault == "none" or blocked_prerequisite else injected_failure
+        None if fault == "none" or blocked_start else injected_failure
     )
     assert caught_failure is expected_failure  # Do not replace the original error.
     expected_entries = (  # Derive entry count from the fixed scenario.
-        [] if blocked_prerequisite else [start_id]
+        [] if blocked_start else [start_id]
     )
     assert receiver_entries == expected_entries  # Zero on either failed prerequisite.
     assert simulator_calls == []  # Start alone cannot authorize invocation.
     saved_starts = (  # No start for rollback or a blocked consumption prerequisite.
-        [] if fault == "before_commit" or blocked_prerequisite else [start]
+        [] if fault == "before_commit" or blocked_start else [start]
     )
     inspect_context(saved_starts)  # Inspect real persistence outside the wrapper.
     with proof_connection(writer) as later_writer:  # Probe reuse without recovery.
@@ -879,6 +922,10 @@ def test_start_only_preserves_consumption_and_observes_close_outcome(
     )  # No diagnostic promotion.
     assert verification_failure is original_verification_failure  # Keep its rejection.
     assert verification_observations == expected_observations  # No injected retry.
+    assert reference_verified is (
+        not blocked_prerequisite and not reference_mismatch
+    )  # Preserve the separate reference gate outcome.
+    assert reference_failure is original_reference_failure  # No diagnostic promotion.
     if fault == "consumption_commit_unknown":  # Keep the original failure observable.
         assert consumption_failure is not None  # A silent stop is not fault evidence.
         assert str(consumption_failure) == "synthetic lost commit acknowledgement"
