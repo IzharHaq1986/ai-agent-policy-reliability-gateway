@@ -85,4 +85,8 @@ VALUES
 INSERT INTO approval_consumption_proof.approvals (approval_id, state)
 VALUES ('30000000-0000-4000-8000-000000000009', 'approved'); -- Separate reference case.
 
+-- A rejected consumption audit must roll back this separate attempted claim.
+INSERT INTO approval_consumption_proof.approvals (approval_id, state)
+VALUES ('30000000-0000-4000-8000-000000000010', 'approved'); -- Rollback-before-start case.
+
 COMMIT;
