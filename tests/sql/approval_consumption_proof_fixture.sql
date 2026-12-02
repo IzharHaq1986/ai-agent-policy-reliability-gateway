@@ -81,4 +81,8 @@ VALUES
     ('30000000-0000-4000-8000-000000000007', 'approved'), -- Wrong delivered audit ID.
     ('30000000-0000-4000-8000-000000000008', 'approved'); -- Unavailable observation.
 
+-- Confirmed consumption must not release a start for another execution.
+INSERT INTO approval_consumption_proof.approvals (approval_id, state)
+VALUES ('30000000-0000-4000-8000-000000000009', 'approved'); -- Separate reference case.
+
 COMMIT;

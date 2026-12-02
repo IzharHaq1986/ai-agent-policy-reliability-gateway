@@ -69,7 +69,7 @@ query separately when diagnosing a failure.
 
 ## Implemented start-only cases
 
-Eight disposable parameter cases compose the existing policy,
+Nine disposable parameter cases compose the existing policy,
 binding, consumption, and start-persistence components. They stop after inspecting
 start intent. They do not call the simulator executor or implement a runtime
 approval controller. The earlier consumption-to-simulator tests above retain
@@ -84,7 +84,8 @@ proof reader checks its pair before the real execution receiver is called once
 with the matching start event. One prerequisite case deliberately loses
 consumption confirmation. Three more acknowledge consumption normally but fail
 independent verification. None of these four prerequisite cases may enter the
-start receiver.
+start receiver. A ninth case verifies consumption normally but rejects a candidate
+start carrying a different execution reference before receiver entry.
 
 | Case | Receiver delivery | Independently inspected evidence | Simulator calls |
 | --- | --- | --- | --- |
@@ -96,6 +97,7 @@ start receiver.
 | Missing consumption verification | Consumption is acknowledged, but the gate receives an empty result; verification fails; no start delivery | The real consumed pair remains saved; no start or terminal event | Zero |
 | Mismatched consumption verification | Consumption is acknowledged, but the reported audit execution ID differs; verification fails; no start delivery | The real matching consumed pair remains unchanged; no start or terminal event | Zero |
 | Unavailable consumption verification | Consumption is acknowledged, but delivery of the reader observation raises a fixed error; verification fails; no start delivery | The real consumed pair remains saved; no start or terminal event | Zero |
+| Candidate start execution-ID mismatch | Consumption is acknowledged and verified, but the separate reference check rejects the candidate before receiver entry | The original consumed pair remains saved; no start or terminal event under either execution ID | Zero |
 
 The lost-consumption case reuses `commit_with_lost_acknowledgement` after the
 actual consumption claim and event insert. It retains the original exception
@@ -135,6 +137,17 @@ promote failed verification or retry the stopped attempt. These injected
 observations do not reproduce replication lag, network failure, or identity
 compromise, and test only the specific delivered audit-ID mismatch shown here.
 
+The reference-mismatch case keeps consumption acknowledgement and verification
+true, but a separate test-owned comparison rejects the candidate start's execution
+ID against the active attempt's ID. Its original assertion failure remains
+separate from consumption, verification, and receiver errors. The candidate is
+structurally valid; the test neither repairs its reference nor sends a replacement.
+Independent audit reads require no start or terminal events under either ID,
+zero receiver entries and connection operations, and zero simulator calls. The
+consumed pair remains saved and a later claim changes zero rows. Reconciliation
+cannot promote the reference check. This proves only this execution-ID comparison,
+not full request binding or production authorization.
+
 The scoped connection wrapper forwards isolation settings and SQL to the actual
 PostgreSQL connection. Each of the four start-delivery cases requires one
 connection attempt and an actual successful start INSERT. The expected phase
@@ -162,20 +175,21 @@ changes zero rows. Repeated inspection preserves all records, the original
 acknowledgement status, error identity, and start delivery count (one in each
 delivery case and zero for each blocked prerequisite); it does not retry delivery
 or resume dispatch. A scenario-local observer of the real fixed simulator entry
-remains empty throughout all eight cases.
+remains empty throughout all nine cases.
 
 The occurrence times are fixed synthetic values. Reference correlation is owned
 by the test; no database-enforced approval/request link or verified human
-identity is added. These eight cases cover the normal control, post-commit close
+identity is added. These nine cases cover the normal control, post-commit close
 error, confirmed start rollback, lost start-commit confirmation, and lost
 consumption confirmation before start delivery, and missing, mismatched, or
-unavailable independent consumption verification. Other consumption failures
-before start and cross-context rejection remain outside this coverage.
+unavailable independent consumption verification, plus candidate start execution-ID
+mismatch. Other consumption failures
+before start and broader cross-context rejection remain outside this coverage.
 
 ## Start-audit proof contract
 
 The following contract retains requirements for the broader disposable proof.
-The eight cases above are implemented; other cases remain future acceptance
+The nine cases above are implemented; other cases remain future acceptance
 requirements. This contract does not enable runtime approval or invocation.
 
 ### Intent, not handover
@@ -254,8 +268,8 @@ validated results and terminal audit handling after invocation.
 
 The following are contract requirements. Normal start, post-commit close error,
 confirmed start rollback, lost start-commit confirmation, the lost-consumption
-prerequisite, and the three independent verification faults are implemented.
-Other consumption failures and cross-context rejection remain proposed
+prerequisite, the three independent verification faults, and start execution-ID mismatch are implemented.
+Other consumption failures and broader cross-context rejection remain proposed
 start-only tests, not executed evidence:
 
 | Case | Start evidence | Required handling |
@@ -264,7 +278,7 @@ start-only tests, not executed evidence:
 | Consumption commits but confirmation is lost | Zero start receiver entries and start-connection operations; no start or terminal event | Preserve the consumed pair and original error; reconciliation cannot release a start |
 | Missing, mismatched audit ID, or unavailable consumption verification | Normally acknowledged consumption; zero start entries and connection operations; no start or terminal event | Keep verification failed and preserve the actual consumed pair; no retry or resume |
 | Other consumption failure before start (proposed) | Start receiver call count is zero; no start for that scenario | Preserve any committed consumption; stop without invocation |
-| Scenario execution references disagree | No start write for the mismatched scenario | Reject before receiver delivery; preserve saved evidence |
+| Candidate start execution reference differs | Confirmed, verified consumption; zero receiver entries or connection operations; no events under either execution ID | Preserve the reference rejection and saved consumed pair; no replacement or resume |
 | Start transaction fails and rollback is confirmed | No start for the failed attempt; consumption and its event remain committed | Stop without invocation; do not restore approval availability |
 | Start commits, then confirmation is lost | Original start independently visible; consumption and its event remain committed | Preserve original failure and identities; no invocation, retry, or automatic resume |
 | Receiver close fails after commit | Original start may be saved; inspect through the separate reader | Treat delivery as failed; saved state cannot authorize continuation |
