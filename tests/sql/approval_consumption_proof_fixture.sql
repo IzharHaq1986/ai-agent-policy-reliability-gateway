@@ -93,4 +93,8 @@ VALUES ('30000000-0000-4000-8000-000000000010', 'approved'); -- Rollback-before-
 INSERT INTO approval_consumption_proof.approvals (approval_id, state)
 VALUES ('30000000-0000-4000-8000-000000000011', 'approved'); -- Revoked-before-claim case.
 
+-- Saved policy/binding evidence must not release this approval after failed delivery.
+INSERT INTO approval_consumption_proof.approvals (approval_id, state)
+VALUES ('30000000-0000-4000-8000-000000000012', 'approved'); -- Binding-close gate case.
+
 COMMIT;

@@ -241,12 +241,42 @@ This is a deterministic committed-before-claim sequence. The existing concurrent
 revocation proofs remain unchanged; this new case adds no race, scheduling,
 human-identity, or production-authorization guarantees.
 
+## Binding close failure blocks consumption
+
+A separate twelfth start-only scenario tests the first delivery acknowledgement
+gate. It uses the actual policy/binding receiver and a scoped connection wrapper
+that forwards the receiver's isolation settings and SQL to real PostgreSQL.
+Both original INSERT operations and real commit must return, followed by real
+connection close. Only then does the wrapper raise a fixed synthetic error.
+The test checks the exact error object, operation order, single receiver entry,
+and the actual driver's closed state. This models a post-close error boundary;
+it does not reproduce a network outage or an actual driver close failure.
+
+The receiver call did not finish normally, so policy/binding acknowledgement
+stays false. Independent audit-reader queries must find the complete original
+policy/binding pair. The proof reader must find the approval still `approved`,
+with no consumption reference or consumption-audit event. Saved records do not
+acknowledge this failed call or authorize continuation.
+
+Separate downstream entry and connection observers require zero consumption
+helper entries, zero consumption-writer connection operations, zero start-receiver
+entries, and zero start-connection operations. Consumption acknowledgement and
+verification stay false; no start or terminal event is saved, and actual simulator
+calls stay at zero. Role-check setup and diagnostic reader connections occur
+outside these scoped observers. Read-only reconciliation preserves the original
+error and saved pair without retry, claim, replacement identities, deletion,
+acknowledgement promotion, or resume.
+
+All earlier proof functions remain unchanged. This synthetic integration sequence
+adds no production controller, complete protected-request binding, verified human
+identity, or live execution authority.
+
 ## Start-audit proof contract
 
 The following contract retains requirements for the broader disposable proof.
-The nine parameter cases and separate audit-rollback and revoked-claim cases
-are implemented. Other cases remain future acceptance requirements. This
-contract does not enable runtime approval or invocation.
+The nine parameter cases and separate audit-rollback, revoked-claim, and
+binding-close cases are implemented. Other cases remain future acceptance
+requirements. This contract does not enable runtime approval or invocation.
 
 ### Intent, not handover
 
@@ -326,12 +356,14 @@ The following are contract requirements. Normal start, post-commit close error,
 confirmed start rollback, lost start-commit confirmation, the lost-consumption
 prerequisite, the three independent verification faults, and start execution-ID mismatch are implemented.
 Consumption-audit rollback and committed revocation before claim are also
-implemented in separate start-only cases.
+implemented in separate start-only cases. The saved-pair binding-close failure
+also blocks entry into consumption and start delivery.
 Other consumption failures and broader cross-context rejection remain proposed
 start-only tests, not executed evidence:
 
 | Case | Start evidence | Required handling |
 | --- | --- | --- |
+| Policy/binding saved, then post-close error | Original pair remains saved; approval stays approved without consumption reference or event | Keep pair acknowledgement false; zero consumption/start entries and writer connections; no execution events or simulator calls |
 | Normally acknowledged start | Exactly one matching start independently visible with the expected policy binding and execution reference | Successful start-only control; no simulator call |
 | Consumption commits but confirmation is lost | Zero start receiver entries and start-connection operations; no start or terminal event | Preserve the consumed pair and original error; reconciliation cannot release a start |
 | Missing, mismatched audit ID, or unavailable consumption verification | Normally acknowledged consumption; zero start entries and connection operations; no start or terminal event | Keep verification failed and preserve the actual consumed pair; no retry or resume |

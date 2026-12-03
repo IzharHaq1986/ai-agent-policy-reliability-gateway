@@ -12,6 +12,9 @@ from psycopg.rows import dict_row  # Compare saved audit rows with the checked e
 
 from gateway import fixture_simulator  # Exercise only the fixed synthetic simulator.
 from gateway import (
+    postgresql_binding_receiver as binding_module,
+)  # Observe the existing pair receiver, not a new persistence implementation.
+from gateway import (
     postgresql_execution_receiver as start_module,
 )  # Reuse start delivery.
 from gateway.audit import (
@@ -1297,3 +1300,252 @@ def test_revoked_consumption_blocks_start(
     assert receiver_entries == []  # Later inspection cannot release a start call.
     assert start_connections == []  # No late connection follows reconciliation.
     assert simulator_calls == []  # End the stopped attempt with zero simulator entries.
+
+
+def test_binding_close_failure_blocks_consumption_and_start(
+    proof_database,  # Retain the disposable database and dedicated proof role checks.
+    simulator_calls,  # Observe actual fixed-simulator entry throughout this case.
+    monkeypatch,  # Restore shared-driver patches before independent inspection.
+):
+    """Preserve a saved pair without releasing consumption after failed delivery."""
+    case_index = 12  # Keep the saved pair and approval separate from earlier cases.
+    writer, reader = (
+        proof_database  # Keep proof-role grants separate from audit grants.
+    )
+    audit_writer = os.environ.get("GATEWAY_TEST_WRITER_DSN")  # Existing audit writer.
+    audit_reader = os.environ.get("GATEWAY_TEST_READER_DSN")  # Existing read-only role.
+    assert audit_writer and audit_reader  # Missing setup must not select another DB.
+    for dsn, role in (  # Independently verify both existing audit-role connections.
+        (audit_writer, "gateway_audit_writer"),  # Never use an owner for start writes.
+        (audit_reader, "gateway_audit_reader"),  # Inspect without writer privileges.
+    ):
+        with proof_connection(dsn) as connection:  # Retain bounded SQL and lock waits.
+            assert connection.execute(  # Reject the wrong database or current role.
+                "SELECT current_database(), current_user"  # No caller SQL is accepted.
+            ).fetchone() == ("gateway_audit_test", role)  # Require the disposable DB.
+
+    approval_id = UUID(  # Match the separately seeded row for this scenario only.
+        f"30000000-0000-4000-8000-{case_index:012d}"  # Synthetic identity only.
+    )
+    execution_id = UUID(  # Use one execution reference across consumption and start.
+        f"40000000-0000-4000-8000-{case_index:012d}"  # Never replace it after an error.
+    )
+    policy_id = (
+        f"50000000-0000-4000-8000-{case_index:012d}"  # Link the real audit pair.
+    )
+    start_id = f"60000000-0000-4000-8000-{case_index:012d}"  # One original start event.
+    snapshot = capture_request_snapshot(  # Retain immutable fixed request context.
+        {  # This is synthetic fixture input, not a human approval request.
+            "tool": "fixture_store",  # Only the existing practice tool is selected.
+            "operation": "READ_ITEM",  # No operational write or external tool call.
+            "arguments": {"item_id": 1},  # Bind the same fixed item throughout.
+        },
+        principal_id="reliability-reader",  # No human authentication.
+    )
+    decision = evaluate_request(  # Reuse the existing policy rather than forge ALLOW.
+        snapshot.to_policy_request(),  # Evaluate the captured request values only.
+        principal_id=snapshot.principal_id,  # Preserve the separately supplied caller.
+    )
+    assert decision["decision"] == "ALLOW"  # A denial must stop before persistence.
+    policy = build_audit_event(  # Use the checked non-executing policy event contract.
+        decision,  # Preserve the actual policy result and its not_executed status.
+        principal_id=snapshot.principal_id,  # Correlate policy and binding context.
+        event_id=policy_id,  # Keep the scenario's exact policy-event reference.
+        occurred_at="2026-01-01T00:00:00Z",  # Synthetic time only.
+    )
+    binding = build_request_binding(  # Use the existing fixed binding contract.
+        policy_event_id=policy_id,  # Link the binding to the real saved policy event.
+        principal_id=snapshot.principal_id,  # Keep the captured caller unchanged.
+        tool=snapshot.tool,  # Match the fixed request's tool.
+        operation=snapshot.operation,  # Match the fixed read operation.
+        item_id=snapshot.item_id,  # Preserve the exact captured practice item.
+    )
+    start = build_execution_event(  # Prepare valid intent without opening a connection.
+        event_id=start_id,  # Retain this candidate identity after the failure.
+        execution_id=str(execution_id),  # Keep the attempted consumption reference.
+        policy_event_id=policy_id,  # Link only to the acknowledged policy/binding pair.
+        occurred_at="2026-01-01T00:00:01Z",  # Fixed fixture time, not trusted UTC.
+        principal_id=snapshot.principal_id,  # Preserve the captured synthetic caller.
+        tool=snapshot.tool,  # Use only the fixed practice tool.
+        operation=snapshot.operation,  # Retain the non-operational read request.
+        status="started",  # Candidate intent is not evidence of actual invocation.
+        reason_code="SIMULATION_STARTED",  # Reuse the existing event contract.
+    )
+
+    unused = [("approved", None, None, None)]  # No consumption or event may be saved.
+    assert observed(reader, approval_id) == unused  # Verify the real seeded approval.
+    receiver = create_postgresql_binding_receiver(audit_writer)  # No connection yet.
+    start_receiver = start_module.create_postgresql_execution_receiver(audit_writer)
+    # Configure actual receivers without invoking either delivery path yet.
+    real_connect = psycopg.connect  # Retain real PostgreSQL access behind observers.
+    phases = []  # Record actual inserts, commit, and close in their observed order.
+    pair_entries = []  # Detect a duplicate pair delivery independently of status flags.
+    owned_connections = []  # Retain actual close state for independent assertions.
+    injected_failure = psycopg.OperationalError(  # Keep a fixed, non-sensitive error.
+        "synthetic binding post-close failure"  # Inject only after actual close.
+    )
+
+    class CloseObservedConnection:
+        """Delegate each real operation and fail only after commit and real close."""
+
+        def __init__(self, connection):
+            self.connection = connection  # Keep the real receiver-owned connection.
+
+        @property  # Expose the receiver's actual transaction setting.
+        def isolation_level(self):
+            return self.connection.isolation_level  # Never substitute wrapper state.
+
+        @isolation_level.setter  # Apply configuration to the underlying driver.
+        def isolation_level(self, value):
+            self.connection.isolation_level = value  # Retain READ COMMITTED behavior.
+
+        def execute(self, *args, **kwargs):
+            result = self.connection.execute(*args, **kwargs)  # Actual SQL runs first.
+            if args and args[0] == binding_module._POLICY_INSERT:  # Exact receiver SQL.
+                phases.append("policy_insert_returned")  # Record successful INSERT.
+            elif args and args[0] == binding_module._BINDING_INSERT:  # Linked record.
+                phases.append("binding_insert_returned")  # Require both real writes.
+            return result  # Preserve driver results and all receiver validation.
+
+        def commit(self):
+            self.connection.commit()  # Make both records durable before injection.
+            phases.append("commit_returned")  # Record only successful real commit.
+
+        def rollback(self):
+            self.connection.rollback()  # Keep unexpected failure cleanup functional.
+            phases.append("rollback_returned")  # Unexpected cleanup fails phase checks.
+
+        def close(self):
+            self.connection.close()  # Complete the actual resource cleanup first.
+            assert self.connection.closed  # Inspect real driver state, not a label.
+            phases.append("close_returned")  # Distinguish real close from injection.
+            raise injected_failure  # The receiver call must remain unacknowledged.
+
+    def pair_connect(conninfo, **kwargs):
+        """Observe only the real policy/binding writer connection during delivery."""
+        assert conninfo == audit_writer  # Reject interception of another role.
+        phases.append("connection_opening")  # Count attempts without credentials.
+        connection = real_connect(conninfo, **kwargs)  # Retain receiver time limits.
+        owned_connections.append(connection)  # Inspect actual closed state afterward.
+        return CloseObservedConnection(connection)  # Inject at the close boundary only.
+
+    def observed_pair(policy_event, request_binding):
+        """Count each delivery entry before delegating to the existing pair receiver."""
+        pair_entries.append(policy_event["event_id"])  # Count failed attempts too.
+        return receiver(policy_event, request_binding)  # Use actual transactional SQL.
+
+    binding_acknowledged = False  # Saved rows cannot acknowledge a failed call.
+    binding_failure = None  # Preserve the original delivery error separately.
+    with monkeypatch.context() as injected:  # Patch only the actual pair delivery.
+        injected.setattr(binding_module.psycopg, "connect", pair_connect)
+        try:  # Do not retry the receiver after any close-boundary failure.
+            assert observed_pair(policy, binding) is None  # Require full normal return.
+        except psycopg.OperationalError as failure:  # Retain the original error object.
+            assert failure is injected_failure  # Reject an unrelated database failure.
+            binding_failure = failure  # Do not infer acknowledgement from saved rows.
+        else:  # Only normal completion through close can acknowledge the pair.
+            binding_acknowledged = True  # Never set by independent inspection.
+    expected_phases = [  # Require the complete real operation order before the fault.
+        "connection_opening",  # One actual writer connection.
+        "policy_insert_returned",  # The parent INSERT really completed.
+        "binding_insert_returned",  # Its linked binding INSERT really completed.
+        "commit_returned",  # Both rows were committed before any close error.
+        "close_returned",  # Real close completed before the synthetic exception.
+    ]
+    assert phases == expected_phases  # Reject missing writes, retry, or rollback paths.
+    assert pair_entries == [policy_id]  # Exactly one failed delivery attempt.
+    assert len(owned_connections) == 1  # No extra writer connection is hidden.
+    assert owned_connections[0].closed  # Independently inspect actual resource closure.
+    assert (
+        binding_acknowledged is False
+    )  # A raised receiver call is not clean delivery.
+    assert (
+        binding_failure is injected_failure
+    )  # Retain the original close-boundary fault.
+
+    def inspect_saved_pair():
+        """Inspect durable records without authorizing downstream work."""
+        assert observed(reader, approval_id) == unused  # Approval remains unconsumed.
+        with proof_connection(audit_reader) as connection:  # Separate read-only role.
+            connection.row_factory = dict_row  # Compare complete saved records.
+            assert connection.execute(  # The original policy must survive the fault.
+                "SELECT * FROM gateway_audit.policy_decisions WHERE event_id = %s",
+                (policy_id,),  # Inspect only the original policy identity.
+            ).fetchall() == [policy]  # Full saved policy matches the checked event.
+            assert connection.execute(  # Inspect the matching original request binding.
+                "SELECT * FROM gateway_audit.request_bindings "  # All saved fields.
+                "WHERE policy_event_id = %s",  # Keep the same policy reference.
+                (policy_id,),  # No replacement identity is allowed after uncertainty.
+            ).fetchall() == [binding]  # Both records committed together.
+            assert (
+                connection.execute(  # Include both start and terminal event types.
+                    "SELECT * FROM gateway_audit.execution_events "  # All statuses.
+                    "WHERE execution_id = %s",  # Inspect the stopped attempt only.
+                    (str(execution_id),),  # No substitute execution is introduced.
+                ).fetchall()
+                == []
+            )  # Saved intent context must not release execution events.
+
+    inspect_saved_pair()  # Use real connections after restoring the shared driver.
+    consumption_entries = []  # Count helper entry independently of acknowledgement.
+    consumption_connections = []  # Count writer connections before helper entry.
+    start_entries = []  # Detect accidental start delivery even if it later fails.
+    start_connections = []  # Observe actual start-writer connection attempts too.
+
+    def downstream_connect(conninfo, **kwargs):
+        """Separate downstream writer activity from earlier setup and reader queries."""
+        if conninfo == writer:  # The consumption role must not open a connection.
+            consumption_connections.append("connection_opening")  # No credentials.
+        else:  # Only a start-writer connection belongs in this scoped observation.
+            assert conninfo == audit_writer  # Reader access stays outside the patch.
+            start_connections.append("connection_opening")  # Count even failed opens.
+        return real_connect(conninfo, **kwargs)  # Preserve actual bounded SQL behavior.
+
+    def observed_claim(connection):
+        """Record consumption-helper entry before delegating to its real transaction."""
+        consumption_entries.append(approval_id)  # Do not replace a call with a flag.
+        return competing_claim(connection, approval_id, execution_id)  # No fake result.
+
+    def observed_start(event):
+        """Count actual start-receiver entry before delegating to persistence."""
+        start_entries.append(event["event_id"])  # Count even failed receiver calls.
+        return start_receiver(event)  # Use the existing real execution receiver.
+
+    consumption_acknowledged = False  # The first failed gate must leave this unset.
+    consumption_verified = False  # No consumed pair is eligible for verification.
+    with monkeypatch.context() as injected:  # Observe only the downstream claim path.
+        injected.setattr(psycopg, "connect", downstream_connect)
+        if binding_acknowledged:  # Failed pair delivery blocks before connection open.
+            with proof_connection(writer) as connection:  # Would use the real writer.
+                consumption_acknowledged = observed_claim(connection) == 1  # Real ack.
+    if consumption_acknowledged:  # Verification cannot repair the failed first gate.
+        assert observed(reader, approval_id) == [  # Query outside the driver patch.
+            ("consumed", execution_id, execution_id, "consumed")  # Exact saved pair.
+        ]
+        consumption_verified = True  # Set only after actual confirmed consumption.
+    with monkeypatch.context() as injected:  # Observe only the downstream start path.
+        injected.setattr(psycopg, "connect", downstream_connect)
+        if (  # All earlier acknowledgements must remain valid on this attempt.
+            binding_acknowledged and consumption_acknowledged and consumption_verified
+        ):
+            assert observed_start(start) is None  # No retry or substitute candidate.
+    assert consumption_entries == []  # No claim helper entered after the first failure.
+    assert consumption_connections == []  # No consumption writer connection opened.
+    assert start_entries == []  # No start receiver entered.
+    assert start_connections == []  # No start writer connection opened.
+    assert simulator_calls == []  # No synthetic handover occurred.
+    inspect_saved_pair()  # Reconciliation only reports durable saved evidence.
+    assert binding_acknowledged is False  # Later reads cannot repair failed delivery.
+    assert binding_failure is injected_failure  # Preserve the original exception.
+    assert consumption_acknowledged is False  # No delayed claim acknowledgement.
+    assert consumption_verified is False  # No diagnostic promotion to eligibility.
+    assert (
+        phases == expected_phases
+    )  # No pair retry or additional transaction occurred.
+    assert pair_entries == [policy_id]  # Retain the original single delivery identity.
+    assert owned_connections[0].closed  # The receiver-owned connection remains closed.
+    assert consumption_entries == []  # Reconciliation cannot trigger a claim.
+    assert consumption_connections == []  # No late consumption connection.
+    assert start_entries == []  # Reconciliation cannot release start delivery.
+    assert start_connections == []  # No late start connection.
+    assert simulator_calls == []  # Finish the stopped attempt with zero actual calls.
