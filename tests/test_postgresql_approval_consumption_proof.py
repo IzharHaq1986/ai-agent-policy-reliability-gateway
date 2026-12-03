@@ -1121,3 +1121,179 @@ def test_consumption_audit_rollback_blocks_start(
     assert (
         simulator_calls == []
     )  # Finish the attempt with zero actual simulator entries.
+
+
+def test_revoked_consumption_blocks_start(
+    proof_database,  # Keep the dedicated approval proof roles and disposable database.
+    simulator_calls,  # Observe actual fixed-simulator entry throughout this case.
+    monkeypatch,  # Restore the start-connection observer before independent reads.
+):
+    """Stop a normally returned rejected claim without reopening a revoked approval."""
+    case_index = 11  # Isolate this committed revocation from every earlier scenario.
+    writer, reader = (
+        proof_database  # Keep proof-role grants separate from audit grants.
+    )
+    audit_writer = os.environ.get("GATEWAY_TEST_WRITER_DSN")  # Existing audit writer.
+    audit_reader = os.environ.get("GATEWAY_TEST_READER_DSN")  # Existing read-only role.
+    assert audit_writer and audit_reader  # Missing setup must not select another DB.
+    for dsn, role in (  # Independently verify both existing audit-role connections.
+        (audit_writer, "gateway_audit_writer"),  # Never use an owner for start writes.
+        (audit_reader, "gateway_audit_reader"),  # Inspect without writer privileges.
+    ):
+        with proof_connection(dsn) as connection:  # Retain bounded SQL and lock waits.
+            assert connection.execute(  # Reject the wrong database or current role.
+                "SELECT current_database(), current_user"  # No caller SQL is accepted.
+            ).fetchone() == ("gateway_audit_test", role)  # Require the disposable DB.
+
+    approval_id = UUID(  # Match the separately seeded row for this scenario only.
+        f"30000000-0000-4000-8000-{case_index:012d}"  # Synthetic identity only.
+    )
+    execution_id = UUID(  # Use one execution reference across consumption and start.
+        f"40000000-0000-4000-8000-{case_index:012d}"  # Never replace it after an error.
+    )
+    policy_id = (
+        f"50000000-0000-4000-8000-{case_index:012d}"  # Link the real audit pair.
+    )
+    start_id = f"60000000-0000-4000-8000-{case_index:012d}"  # One original start event.
+    snapshot = capture_request_snapshot(  # Retain immutable fixed request context.
+        {  # This is synthetic fixture input, not a human approval request.
+            "tool": "fixture_store",  # Only the existing practice tool is selected.
+            "operation": "READ_ITEM",  # No operational write or external tool call.
+            "arguments": {"item_id": 1},  # Bind the same fixed item throughout.
+        },
+        principal_id="reliability-reader",  # No human authentication.
+    )
+    decision = evaluate_request(  # Reuse the existing policy rather than forge ALLOW.
+        snapshot.to_policy_request(),  # Evaluate the captured request values only.
+        principal_id=snapshot.principal_id,  # Preserve the separately supplied caller.
+    )
+    assert decision["decision"] == "ALLOW"  # A denial must stop before persistence.
+    policy = build_audit_event(  # Use the checked non-executing policy event contract.
+        decision,  # Preserve the actual policy result and its not_executed status.
+        principal_id=snapshot.principal_id,  # Correlate policy and binding context.
+        event_id=policy_id,  # Keep the scenario's exact policy-event reference.
+        occurred_at="2026-01-01T00:00:00Z",  # Synthetic time only.
+    )
+    binding = build_request_binding(  # Use the existing fixed binding contract.
+        policy_event_id=policy_id,  # Link the binding to the real saved policy event.
+        principal_id=snapshot.principal_id,  # Keep the captured caller unchanged.
+        tool=snapshot.tool,  # Match the fixed request's tool.
+        operation=snapshot.operation,  # Match the fixed read operation.
+        item_id=snapshot.item_id,  # Preserve the exact captured practice item.
+    )
+    assert create_postgresql_binding_receiver(audit_writer)(policy, binding) is None
+    # The pair receiver must acknowledge commit and close before consumption begins.
+
+    start = build_execution_event(  # Prepare valid intent without opening a connection.
+        event_id=start_id,  # Retain this candidate identity after the failure.
+        execution_id=str(execution_id),  # Keep the attempted consumption reference.
+        policy_event_id=policy_id,  # Link only to the acknowledged policy/binding pair.
+        occurred_at="2026-01-01T00:00:01Z",  # Fixed fixture time, not trusted UTC.
+        principal_id=snapshot.principal_id,  # Preserve the captured synthetic caller.
+        tool=snapshot.tool,  # Use only the fixed practice tool.
+        operation=snapshot.operation,  # Retain the non-operational read request.
+        status="started",  # Candidate intent is not evidence of actual invocation.
+        reason_code="SIMULATION_STARTED",  # Reuse the existing event contract.
+    )
+
+    approved = [("approved", None, None, None)]  # Require the separate unused seed.
+    revoked = [("revoked", None, None, None)]  # Rejection must preserve cancellation.
+    assert observed(reader, approval_id) == approved  # Verify the initial real row.
+    phases = []  # Record successful operations only after their actual completion.
+    with proof_connection(writer) as connection:  # Use the existing revocation helper.
+        assert revoke(connection, approval_id) == "revoked"  # Actual state UPDATE.
+        phases.append("revocation_returned")  # An UPDATE alone is not a saved outcome.
+        connection.commit()  # Make cancellation durable before the claim starts.
+        phases.append("revocation_committed")  # Record only normal commit return.
+    assert observed(reader, approval_id) == revoked  # Independent saved-state check.
+    phases.append("revocation_observed")  # Prove revocation preceded consumption.
+    consumption_acknowledged = False  # Normal return alone cannot confirm consumption.
+    claim_outcomes = []  # Preserve the returned rejection without another claim.
+    with proof_connection(
+        writer
+    ) as connection:  # Use one new bounded claim connection.
+        changed = competing_claim(connection, approval_id, execution_id)  # One attempt.
+        claim_outcomes.append(changed)  # Observe the actual helper return, not a label.
+        consumption_acknowledged = (
+            changed == 1
+        )  # Only a successful consumed commit counts.
+    phases.append("claim_returned")  # Rejection returned normally, without exception.
+    assert claim_outcomes == [0]  # The revoked row must not be consumed or audited.
+    assert consumption_acknowledged is False  # Reject an acknowledgement-on-return bug.
+    expected_phases = [  # Check operation order independently of the recorded list.
+        "revocation_returned",  # The state-changing helper returned first.
+        "revocation_committed",  # Normal commit finished before any claim.
+        "revocation_observed",  # A separate reader confirmed durable cancellation.
+        "claim_returned",  # The only claim returned zero normally.
+    ]
+    assert phases == expected_phases  # Detect missing steps or additional operations.
+
+    def inspect_revoked():
+        """Inspect saved cancellation and context without claiming or repairing it."""
+        assert observed(reader, approval_id) == revoked  # No reference or event exists.
+        with proof_connection(
+            audit_reader
+        ) as connection:  # Use the separate audit role.
+            connection.row_factory = dict_row  # Compare complete saved records.
+            assert connection.execute(  # Revocation cannot erase earlier policy proof.
+                "SELECT * FROM gateway_audit.policy_decisions WHERE event_id = %s",
+                (policy_id,),  # Retain the original policy identity.
+            ).fetchall() == [policy]  # The acknowledged policy remains unchanged.
+            assert connection.execute(  # Preserve the exact captured request binding.
+                "SELECT * FROM gateway_audit.request_bindings "  # All binding fields.
+                "WHERE policy_event_id = %s",  # Match the acknowledged policy context.
+                (policy_id,),  # Never replace the original reference after rejection.
+            ).fetchall() == [binding]  # No compensation rewrites the earlier evidence.
+            assert (
+                connection.execute(  # Inspect both start and terminal event types.
+                    "SELECT * FROM gateway_audit.execution_events "  # All statuses.
+                    "WHERE execution_id = %s",  # Check the stopped attempt's execution.
+                    (str(execution_id),),  # No replacement execution is introduced.
+                ).fetchall()
+                == []
+            )  # No execution event may follow this rejected claim.
+
+    inspect_revoked()  # Establish preserved context before checking delivery gating.
+    receiver = start_module.create_postgresql_execution_receiver(audit_writer)
+    # Receiver configuration itself opens no start connection.
+    receiver_entries = []  # Count actual entries independently of gate status flags.
+    start_connections = []  # Count connection attempts independently of receiver entry.
+    real_connect = psycopg.connect  # Retain the actual driver behind the observer.
+
+    def observed_start(event):
+        """Count every receiver entry before delegating to actual persistence."""
+        receiver_entries.append(event["event_id"])  # Count failed delivery calls too.
+        return receiver(event)  # Keep the existing real receiver behavior.
+
+    def observed_connect(conninfo, **kwargs):
+        """Record any start-connection attempt without exposing credentials."""
+        assert conninfo == audit_writer  # Observe only the intended start writer.
+        start_connections.append("connection_opening")  # Count even a failing connect.
+        return real_connect(conninfo, **kwargs)  # Do not fabricate a successful result.
+
+    consumption_verified = False  # A revoked row cannot verify a consumed pair.
+    if consumption_acknowledged:  # Only successful consumption may reach this check.
+        assert observed(reader, approval_id) == [  # Use the real independent reader.
+            ("consumed", execution_id, execution_id, "consumed")  # Exact saved pair.
+        ]
+        consumption_verified = True  # A normal rejection cannot set this flag.
+    with monkeypatch.context() as injected:  # Limit connection observation to delivery.
+        injected.setattr(start_module.psycopg, "connect", observed_connect)
+        # Independent reader connections stay outside this shared-driver patch.
+        if consumption_acknowledged and consumption_verified:  # Require both gates.
+            assert observed_start(start) is None  # Only a confirmed path may enter.
+    assert receiver_entries == []  # No rejected claim can enter the start receiver.
+    assert start_connections == []  # No start connection opens behind the entry gate.
+    assert simulator_calls == []  # No practice handover follows rejection.
+    inspect_revoked()  # Read-only reconciliation cannot restore or retry this approval.
+    assert consumption_acknowledged is False  # Saved cancellation cannot promote ack.
+    assert consumption_verified is False  # A revoked row is not consumption evidence.
+    assert claim_outcomes == [
+        0
+    ]  # Preserve the original normal rejection, without retry.
+    assert (
+        phases == expected_phases
+    )  # No extra revocation or consumption step occurred.
+    assert receiver_entries == []  # Later inspection cannot release a start call.
+    assert start_connections == []  # No late connection follows reconciliation.
+    assert simulator_calls == []  # End the stopped attempt with zero simulator entries.
