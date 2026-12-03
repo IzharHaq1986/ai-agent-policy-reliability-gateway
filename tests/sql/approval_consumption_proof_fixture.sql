@@ -89,4 +89,8 @@ VALUES ('30000000-0000-4000-8000-000000000009', 'approved'); -- Separate referen
 INSERT INTO approval_consumption_proof.approvals (approval_id, state)
 VALUES ('30000000-0000-4000-8000-000000000010', 'approved'); -- Rollback-before-start case.
 
+-- Commit revocation before the one rejected claim in this separate start proof.
+INSERT INTO approval_consumption_proof.approvals (approval_id, state)
+VALUES ('30000000-0000-4000-8000-000000000011', 'approved'); -- Revoked-before-claim case.
+
 COMMIT;
