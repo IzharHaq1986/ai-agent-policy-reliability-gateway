@@ -271,12 +271,43 @@ All earlier proof functions remain unchanged. This synthetic integration sequenc
 adds no production controller, complete protected-request binding, verified human
 identity, or live execution authority.
 
+## Binding rollback blocks consumption
+
+A separate thirteenth scenario complements the saved-pair post-close case.
+The actual pair receiver executes both real INSERTs. Immediately after the
+binding INSERT returns, the wrapper checks that the transaction is active and
+raises a fixed synthetic application error. The receiver must never call commit;
+a separate entry counter detects commit attempts even if they fail.
+
+The production receiver's existing failure path performs real rollback and
+close. The proof checks the original exception object, the ordered INSERT,
+rollback, and close observations, one rollback returning an idle transaction,
+and the actual closed connection state. Independent audit-reader queries must
+find neither the original policy nor its request binding. No manual deletion
+is used, and idle transaction status alone is not treated as rollback proof.
+
+The approval remains `approved` without a consumption reference or audit event.
+Pair acknowledgement, consumption acknowledgement, and consumption verification
+stay false. Separate downstream observers require zero consumption-helper
+entries, consumption-writer connections, start-receiver entries, and start-writer
+connections. No start or terminal execution event or simulator call may occur.
+Read-only reconciliation preserves absence and the original failure without
+recreating the pair, retrying delivery, claiming approval, changing identities,
+promoting acknowledgement, or resuming the stopped attempt.
+
+The distinction is transactional: this case leaves neither pair record saved,
+whereas the post-close case preserves both committed records. Both block all
+downstream progress. The new injection models an application error after real
+successful INSERTs, not a constraint rejection or reproduced network outage.
+All earlier proof functions remain unchanged, and no production authorization
+or real human-approved execution is established.
+
 ## Start-audit proof contract
 
 The following contract retains requirements for the broader disposable proof.
 The nine parameter cases and separate audit-rollback, revoked-claim, and
-binding-close cases are implemented. Other cases remain future acceptance
-requirements. This contract does not enable runtime approval or invocation.
+binding-close and binding-rollback cases are implemented. Other cases remain
+future acceptance requirements. This contract does not enable runtime approval or invocation.
 
 ### Intent, not handover
 
@@ -357,12 +388,14 @@ confirmed start rollback, lost start-commit confirmation, the lost-consumption
 prerequisite, the three independent verification faults, and start execution-ID mismatch are implemented.
 Consumption-audit rollback and committed revocation before claim are also
 implemented in separate start-only cases. The saved-pair binding-close failure
-also blocks entry into consumption and start delivery.
+also blocks entry into consumption and start delivery. Pre-commit pair rollback
+is implemented in a separate case with no saved policy or binding.
 Other consumption failures and broader cross-context rejection remain proposed
 start-only tests, not executed evidence:
 
 | Case | Start evidence | Required handling |
 | --- | --- | --- |
+| Policy/binding INSERTs complete, then pre-commit error | Real rollback leaves neither pair record saved; approval stays approved without consumption evidence | Zero commit calls; acknowledgement false; zero consumption/start activity, execution events, and simulator calls |
 | Policy/binding saved, then post-close error | Original pair remains saved; approval stays approved without consumption reference or event | Keep pair acknowledgement false; zero consumption/start entries and writer connections; no execution events or simulator calls |
 | Normally acknowledged start | Exactly one matching start independently visible with the expected policy binding and execution reference | Successful start-only control; no simulator call |
 | Consumption commits but confirmation is lost | Zero start receiver entries and start-connection operations; no start or terminal event | Preserve the consumed pair and original error; reconciliation cannot release a start |
