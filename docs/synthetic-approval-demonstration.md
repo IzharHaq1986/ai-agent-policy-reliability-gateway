@@ -425,6 +425,95 @@ Remaining implementation requires its own recorded scope and real isolated
 PostgreSQL acceptance, including full existing checks and resource cleanup.
 Earlier consumption or start-only receipts do not verify newly added cases.
 
+## Proposed post-start request-binding proof
+
+This section is a future test contract, not implemented acceptance evidence.
+It defines one limited comparison after acknowledged start persistence. Existing
+passing consumption and start-only tests do not establish this comparison, and
+this document enables no invocation or production authorization.
+
+### Purpose and independent expected context
+
+A policy decision answers whether a supported request is permitted by that
+policy. It does not establish that a later candidate is the original request.
+The existing policy can return `ALLOW` for both item 1 and item 2 under
+`reliability-reader`, `fixture_store`, and `READ_ITEM`. Both candidates are
+structurally valid, but substituting item 2 for the saved item 1 changes the
+request. An additional policy `ALLOW` cannot repair that mismatch.
+
+Use the existing immutable
+[`RequestSnapshot`](../src/gateway/request_snapshot.py),
+[request-binding builder and validator](../src/gateway/request_binding.py),
+[policy evaluator](../src/gateway/policy.py), and actual persistence receivers.
+Do not introduce a second approval store or grant broader database privileges.
+
+The original snapshot must be captured before candidate construction or fault
+injection. Independently inspect the saved policy and request binding through
+`gateway_audit_reader`, and the committed consumption/audit pair through the
+separate approval proof reader. Establish expected context from those original
+records and the captured snapshot, never by copying the candidate's claims into
+both sides of the comparison.
+
+| Context | Required future comparison |
+| --- | --- |
+| Policy-event reference | The original policy ID agrees with the saved binding and acknowledged start; the candidate cannot select a replacement policy |
+| Execution reference | The active attempt agrees with both consumption references and the acknowledged start; a replacement execution cannot bypass a mismatch |
+| Request values | Compare candidate principal, tool, operation, and item ID against the original snapshot and independently inspected binding |
+| Record format and policy context | Validate the supported binding format; inspect the original saved ALLOW decision and its policy version without claiming current authorization or version freshness |
+
+The start record has no item ID or approval ID. Correlate its existing policy
+and execution references with the saved binding and proof records; do not invent
+new fields. The consumption fixture has no database-enforced protected-request
+link. Test-owned correlation remains a limited proof, not complete approval
+binding, authenticated identity, or separation of duties.
+
+### Initial two-scenario acceptance scope
+
+A future implementation must use separately seeded approvals and fixed,
+independent scenario identities. In each case, require normal acknowledgement
+of the policy/binding pair, normal consumption commit acknowledgement, a real
+independent matching-pair read, and normal start-receiver completion through
+close. Independently inspect the original start before the proposed comparison.
+Any earlier failure stops the attempt before reaching this new check.
+
+| Proposed scenario | Candidate and expected observation | Required containment |
+| --- | --- | --- |
+| Matching control | Original and saved binding name item 1; a separately constructed valid candidate names item 1 and matches the supported context | Report only that this synthetic comparison passed; preserve spent consumption and the original start; zero simulator calls and no terminal event |
+| Item mismatch | Original and saved binding name item 1; a separately constructed valid candidate names item 2; policy may still return ALLOW | Retain an explicit comparison rejection; preserve spent consumption and the original start; zero simulator calls and no terminal event |
+
+The comparison must run after acknowledged start persistence and before any
+possible invocation branch. Keep the original candidate and independently
+established expected values distinct. Do not rewrite item 2 to item 1, change the
+snapshot or saved binding, replace policy/execution IDs, or submit a replacement
+candidate after rejection. A matching control ends at comparison evidence; it
+does not invoke the simulator or mark approval eligibility as satisfied.
+
+Independent post-check reads must confirm unchanged original policy/binding,
+the same consumed approval and matching consumption event, and exactly the
+original start with no terminal event. A later reuse probe must change zero
+rows in both scenarios. Actual simulator-entry observation must remain empty,
+including after read-only reconciliation. Preserve the original rejection and
+acknowledgement statuses; inspection cannot convert a failed check into a
+successful attempt, retry it, or resume execution.
+
+### Additional failure requirements and remaining gates
+
+Missing saved binding evidence, an unavailable reader, malformed candidate
+data, and other context mismatches must stop or fail the future proof before
+invocation. They require separately scoped tests; the initial two scenarios do
+not establish coverage for those cases or actual database/network outages.
+Keep infrastructure/setup failures distinct from the deliberately rejected
+item candidate so unrelated errors cannot be reported as proof success.
+
+This check does not complete the final dispatch gate. Requester authentication,
+independent human sign-off, current scope authority, current policy and applicable
+versions, expiry, healthy trusted time, and a justified interval between checks
+and invocation remain unresolved requirements. Result validation and terminal
+audit handling remain required before any future invocation slice can be called
+complete. No timing threshold, human identity, or execution authority may be
+inferred from matching fixture values. Live NTS collection remains outside this
+contract, and approval eligibility remains blocked.
+
 ## Limits
 
 These tests prove the explicitly written test sequence, not an integrated runtime
