@@ -97,4 +97,8 @@ VALUES ('30000000-0000-4000-8000-000000000011', 'approved'); -- Revoked-before-c
 INSERT INTO approval_consumption_proof.approvals (approval_id, state)
 VALUES ('30000000-0000-4000-8000-000000000012', 'approved'); -- Binding-close gate case.
 
+-- Both policy/binding INSERTs roll back before this approval can be claimed.
+INSERT INTO approval_consumption_proof.approvals (approval_id, state)
+VALUES ('30000000-0000-4000-8000-000000000013', 'approved'); -- Pair-rollback gate case.
+
 COMMIT;
