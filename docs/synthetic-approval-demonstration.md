@@ -425,12 +425,13 @@ Remaining implementation requires its own recorded scope and real isolated
 PostgreSQL acceptance, including full existing checks and resource cleanup.
 Earlier consumption or start-only receipts do not verify newly added cases.
 
-## Proposed post-start request-binding proof
+## Post-start request-binding proof
 
-This section is a future test contract, not implemented acceptance evidence.
-It defines one limited comparison after acknowledged start persistence. Existing
-passing consumption and start-only tests do not establish this comparison, and
-this document enables no invocation or production authorization.
+The initial two item scenarios below are implemented in the synthetic PostgreSQL
+integration proof. They define one limited comparison after acknowledged start
+persistence. New pinned acceptance is required for this added coverage; earlier
+receipts do not establish it. Additional failure cases remain future requirements,
+and this proof enables no invocation or production authorization.
 
 ### Purpose and independent expected context
 
@@ -467,22 +468,22 @@ new fields. The consumption fixture has no database-enforced protected-request
 link. Test-owned correlation remains a limited proof, not complete approval
 binding, authenticated identity, or separation of duties.
 
-### Initial two-scenario acceptance scope
+### Implemented initial two-scenario scope
 
-A future implementation must use separately seeded approvals and fixed,
-independent scenario identities. In each case, require normal acknowledgement
+The two parameter cases use separately seeded approvals and fixed, independent
+scenario identities. Each case requires normal acknowledgement
 of the policy/binding pair, normal consumption commit acknowledgement, a real
 independent matching-pair read, and normal start-receiver completion through
-close. Independently inspect the original start before the proposed comparison.
+close. Independently inspect the original start before the comparison.
 Any earlier failure stops the attempt before reaching this new check.
 
-| Proposed scenario | Candidate and expected observation | Required containment |
+| Implemented scenario | Candidate and expected observation | Required containment |
 | --- | --- | --- |
 | Matching control | Original and saved binding name item 1; a separately constructed valid candidate names item 1 and matches the supported context | Report only that this synthetic comparison passed; preserve spent consumption and the original start; zero simulator calls and no terminal event |
 | Item mismatch | Original and saved binding name item 1; a separately constructed valid candidate names item 2; policy may still return ALLOW | Retain an explicit comparison rejection; preserve spent consumption and the original start; zero simulator calls and no terminal event |
 
-The comparison must run after acknowledged start persistence and before any
-possible invocation branch. Keep the original candidate and independently
+The test-owned comparison runs after acknowledged start persistence and before
+any possible invocation branch. Keep the original candidate and independently
 established expected values distinct. Do not rewrite item 2 to item 1, change the
 snapshot or saved binding, replace policy/execution IDs, or submit a replacement
 candidate after rejection. A matching control ends at comparison evidence; it
@@ -496,10 +497,26 @@ including after read-only reconciliation. Preserve the original rejection and
 acknowledgement statuses; inspection cannot convert a failed check into a
 successful attempt, retry it, or resume execution.
 
+The test checks the complete saved policy, binding, consumption pair, and start
+outside the expected-rejection handler. It corroborates the inspected binding's
+principal, tool, operation, and item with the original immutable snapshot before
+building a separate candidate. Both candidates must pass structural capture,
+binding validation, and the actual policy evaluator. Only the explicit equality
+assertion belongs inside the comparison's rejection handler; setup or database
+failures propagate rather than masquerading as expected mismatch evidence.
+
+Matching sets only `comparison_passed`; item mismatch retains the original
+`POST_START_REQUEST_MISMATCH` assertion. Both cases check one comparison,
+unchanged candidate input and binding, unchanged original snapshot and records,
+one acknowledged start delivery, a zero-row reuse probe, no terminal event, and
+zero actual simulator entries. Read-only reconciliation preserves successful
+prerequisite acknowledgements and the original comparison outcome. This remains
+test-owned composition, not a production gate or a complete final authorization.
+
 ### Additional failure requirements and remaining gates
 
 Missing saved binding evidence, an unavailable reader, malformed candidate
-data, and other context mismatches must stop or fail the future proof before
+data, and other context mismatches must stop or fail a future extension before
 invocation. They require separately scoped tests; the initial two scenarios do
 not establish coverage for those cases or actual database/network outages.
 Keep infrastructure/setup failures distinct from the deliberately rejected
