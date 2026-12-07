@@ -101,4 +101,10 @@ VALUES ('30000000-0000-4000-8000-000000000012', 'approved'); -- Binding-close ga
 INSERT INTO approval_consumption_proof.approvals (approval_id, state)
 VALUES ('30000000-0000-4000-8000-000000000013', 'approved'); -- Pair-rollback gate case.
 
+-- Keep matching and mismatched post-start item comparisons on separate approvals.
+INSERT INTO approval_consumption_proof.approvals (approval_id, state)
+VALUES
+    ('30000000-0000-4000-8000-000000000014', 'approved'), -- Matching item 1.
+    ('30000000-0000-4000-8000-000000000015', 'approved'); -- Item 2 against saved item 1.
+
 COMMIT;

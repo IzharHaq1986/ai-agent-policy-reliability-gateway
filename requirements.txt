@@ -1,5 +1,7 @@
 # API runtime dependencies.
 fastapi==0.142.2
+# Keep FastAPI's legacy logs import compatible with strict warning checks.
+opentelemetry-api==1.45.2
 uvicorn==0.54.0
 
 # PostgreSQL audit persistence driver.
