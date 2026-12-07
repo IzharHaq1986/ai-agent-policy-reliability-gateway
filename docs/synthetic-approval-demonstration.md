@@ -502,8 +502,8 @@ outside the expected-rejection handler. It corroborates the inspected binding's
 principal, tool, operation, and item with the original immutable snapshot before
 building a separate candidate. Both candidates must pass structural capture,
 binding validation, and the actual policy evaluator. Only the explicit equality
-assertion belongs inside the comparison's rejection handler; setup or database
-failures propagate rather than masquerading as expected mismatch evidence.
+check and its rejection belong inside the comparison's rejection handler; setup
+or database failures propagate rather than masquerading as mismatch evidence.
 
 Matching sets only `comparison_passed`; item mismatch retains the original
 `POST_START_REQUEST_MISMATCH` assertion. Both cases check one comparison,
@@ -513,12 +513,37 @@ zero actual simulator entries. Read-only reconciliation preserves successful
 prerequisite acknowledgements and the original comparison outcome. This remains
 test-owned composition, not a production gate or a complete final authorization.
 
+### Missing post-start binding result
+
+`test_missing_post_start_binding_result` adds one isolated synthetic empty-result
+case after normally acknowledged start persistence. It establishes the real saved
+policy/binding, confirmed and independently verified spent consumption, and the
+original start before faulting a separate post-start binding lookup. The lookup
+uses the existing audit reader to fetch and verify the real binding, then returns
+an empty list. This models lost reader-result evidence, not deleted rows or an
+actual database/network outage.
+
+A structurally valid item-1 candidate passes policy but cannot replace the missing
+saved evidence, even though its item matches the original immutable snapshot.
+The test records `POST_START_BINDING_MISSING` before any item comparison; reader
+and setup errors remain outside that rejection handler. It requires zero
+comparison entries, no comparison pass, and zero actual simulator calls.
+
+Separate, unfaulted PostgreSQL inspections confirm that policy/binding, spent
+consumption and audit references, and the single original start remain intact.
+A reuse probe changes zero rows, and no terminal event appears. Later inspection
+cannot retry the verification lookup, replace its empty result, change the
+original failure, or resume comparison. Candidate and original context stay
+unchanged. This is test-owned composition and grants no execution authority.
+New acceptance evidence is required for this added case; earlier receipts do not
+certify it.
+
 ### Additional failure requirements and remaining gates
 
-Missing saved binding evidence, an unavailable reader, malformed candidate
-data, and other context mismatches must stop or fail a future extension before
-invocation. They require separately scoped tests; the initial two scenarios do
-not establish coverage for those cases or actual database/network outages.
+An unavailable reader, malformed candidate data, and other context mismatches
+must stop or fail a future extension before invocation. They require separately
+scoped tests; the matching, mismatching, and synthetic empty-result cases do not
+establish coverage for those cases or actual database/network outages.
 Keep infrastructure/setup failures distinct from the deliberately rejected
 item candidate so unrelated errors cannot be reported as proof success.
 

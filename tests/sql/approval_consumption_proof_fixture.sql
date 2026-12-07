@@ -107,4 +107,8 @@ VALUES
     ('30000000-0000-4000-8000-000000000014', 'approved'), -- Matching item 1.
     ('30000000-0000-4000-8000-000000000015', 'approved'); -- Item 2 against saved item 1.
 
+-- Missing post-start lookup evidence must not revive this spent approval.
+INSERT INTO approval_consumption_proof.approvals (approval_id, state)
+VALUES ('30000000-0000-4000-8000-000000000016', 'approved'); -- Empty-result case.
+
 COMMIT;
