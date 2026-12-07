@@ -2020,11 +2020,10 @@ def test_post_start_item_binding_comparison(
     comparison_observations = []  # Detect re-evaluation or repair after rejection.
     comparison_observations.append("compared")  # Exactly one post-start comparison.
     try:  # Catch only the intended comparison; real reader/setup checks are outside.
-        assert (  # Require both validated full binding and original snapshot agreement.
+        if not (  # Require both validated full binding and original snapshot agreement.
             candidate_binding == saved_binding and candidate_context == original_context
-        ), (
-            "POST_START_REQUEST_MISMATCH"
-        )  # Fixed explicit rejection, no sensitive values.
+        ):  # Reject disagreement without pytest adding compared values to the message.
+            raise AssertionError("POST_START_REQUEST_MISMATCH")  # Fixed rejection.
     except AssertionError as failure:  # Preserve the actual comparison rejection.
         comparison_failure = failure  # Later inspection must not replace this outcome.
     else:  # Matching only this comparison cannot grant execution permission.
