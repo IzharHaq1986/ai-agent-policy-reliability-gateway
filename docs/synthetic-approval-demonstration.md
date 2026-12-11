@@ -596,6 +596,33 @@ This is test-owned coverage of one malformed item type, not all malformed inputs
 a production authorization controller, or permission to invoke. Fresh acceptance
 evidence is required for the added case.
 
+### Unsupported post-start binding format
+
+`test_unsupported_post_start_binding_format` establishes normal policy/binding,
+confirmed and independently verified consumption, and acknowledged start before
+reading the complete original binding through the real audit reader. The real
+query and normal connection close must succeed before the test constructs a
+separate result copy with `schema_version` changed from 1 to unsupported integer
+2. Every other field remains unchanged. No stored row is altered.
+
+The valid item-1 candidate does not excuse the unsupported binding format. One
+observed call delegates to the existing `validate_request_binding` implementation
+and requires `RequestBindingValidationError` with `Invalid request binding`.
+Only that call belongs in the expected-error handler; unexpected query, setup,
+or close errors surface directly. Rejection returns no checked binding, leaves
+comparison unentered and unpassed, and produces zero actual simulator calls.
+
+Independent PostgreSQL reads retain the original supported policy/binding,
+spent consumption and matching audit references, and the single original start
+with no terminal event. A reuse probe changes zero rows. Later diagnostic reads
+cannot replace the rejected copy, normalize its version, retry validation, or
+resume comparison. Candidate and original request values remain unchanged.
+
+This is an injected unsupported lookup-result format, not actual database
+corruption, schema migration, or outage coverage. Existing matching controls
+remain separate. Neither a supported binding nor a passed comparison establishes
+human approval or invocation authority; this slice makes no application changes.
+
 ### Additional failure requirements and remaining gates
 
 Actual reader unavailability, other malformed candidate forms, and other context

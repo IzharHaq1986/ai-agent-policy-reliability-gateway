@@ -119,4 +119,8 @@ VALUES ('30000000-0000-4000-8000-000000000017', 'approved'); -- Reader-error cas
 INSERT INTO approval_consumption_proof.approvals (approval_id, state)
 VALUES ('30000000-0000-4000-8000-000000000018', 'approved'); -- Boolean-item case.
 
+-- An unsupported delivered binding format must not revive this spent approval.
+INSERT INTO approval_consumption_proof.approvals (approval_id, state)
+VALUES ('30000000-0000-4000-8000-000000000019', 'approved'); -- Format-version case.
+
 COMMIT;
