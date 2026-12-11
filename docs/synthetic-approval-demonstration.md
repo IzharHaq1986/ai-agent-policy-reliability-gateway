@@ -538,12 +538,41 @@ unchanged. This is test-owned composition and grants no execution authority.
 New acceptance evidence is required for this added case; earlier receipts do not
 certify it.
 
+### Post-start binding reader exception
+
+`test_post_start_binding_reader_exception` adds one isolated synthetic reader
+result-delivery exception after normally acknowledged start persistence. A
+structurally valid, policy-allowed item-1 candidate cannot substitute for failed
+verification. Before injection, a bounded real query through the existing audit
+reader verifies the saved binding, and its real connection closes normally.
+These operations and their assertions remain outside the expected-error handler.
+
+The result-delivery boundary then raises a specific `psycopg.OperationalError`
+with `POST_START_BINDING_READER_ERROR`. The handler accepts only that exact
+exception object; an unexpected operational error is re-raised. Ordered phase
+observations require verified read, normal close, then deliberate injection.
+The result remains undelivered (`None`), with zero comparison entries, no
+comparison pass, no terminal event, and zero actual simulator entries. The error
+is never translated into missing-result or item-mismatch evidence.
+
+Separate unfaulted readers confirm intact policy/binding, spent consumption and
+audit references, and the single original acknowledged start. Reuse changes zero
+rows. After diagnosis, the same exception and undelivered result remain, the
+verification connection stays closed, and lookup/start counts and operation order
+remain unchanged. Candidate and original context are not repaired or replaced.
+
+This is test-owned synthetic boundary-error coverage. It does not create a real
+SQL failure, connection outage, close failure, or timeout, and it does not prove
+production resilience or authorize execution. Fresh acceptance evidence is
+required for this additional case.
+
 ### Additional failure requirements and remaining gates
 
-An unavailable reader, malformed candidate data, and other context mismatches
-must stop or fail a future extension before invocation. They require separately
-scoped tests; the matching, mismatching, and synthetic empty-result cases do not
-establish coverage for those cases or actual database/network outages.
+Actual reader unavailability, malformed candidate data, and other context
+mismatches must stop or fail a future extension before invocation. They require
+separately scoped tests; the matching, mismatching, synthetic empty-result, and
+injected reader-boundary exception cases do not establish coverage for actual
+database/network outages or those additional failures.
 Keep infrastructure/setup failures distinct from the deliberately rejected
 item candidate so unrelated errors cannot be reported as proof success.
 
