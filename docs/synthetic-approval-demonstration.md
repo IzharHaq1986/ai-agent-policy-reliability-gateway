@@ -566,13 +566,43 @@ SQL failure, connection outage, close failure, or timeout, and it does not prove
 production resilience or authorize execution. Fresh acceptance evidence is
 required for this additional case.
 
+### Malformed post-start candidate
+
+`test_malformed_post_start_candidate` adds one isolated boolean-item case after
+normally acknowledged start persistence. The original item-1 snapshot, saved
+policy/binding, confirmed and independently verified consumption, and original
+start are established and independently inspected before candidate processing.
+The separate candidate supplies `True` where an integer item ID is required.
+
+The test invokes the existing `capture_request_snapshot` validator once and
+requires its `RequestSnapshotValidationError` with `Invalid request snapshot`.
+Database/setup checks stay outside this specific rejection handler. Candidate
+capture, policy evaluation, and binding construction are observed only after
+prerequisite setup; wrappers delegate to the existing implementations and are
+restored automatically. Rejection produces no candidate snapshot, zero candidate
+policy and binding-builder entries, zero comparison entries, no comparison pass,
+no terminal event, and zero actual simulator calls.
+
+Separate real PostgreSQL readers verify the intact policy/binding, spent
+consumption and audit references, and original single acknowledged start. A reuse
+probe changes zero rows. Later diagnosis cannot retry validation, normalize the
+input, replace the error/snapshot, or release downstream processing. Both identity
+and type checks ensure the candidate remains boolean `True`, since ordinary
+Python equality alone would not distinguish it from integer `1`. The original
+snapshot remains integer item 1, and successful prerequisite acknowledgements
+remain unchanged.
+
+This is test-owned coverage of one malformed item type, not all malformed inputs,
+a production authorization controller, or permission to invoke. Fresh acceptance
+evidence is required for the added case.
+
 ### Additional failure requirements and remaining gates
 
-Actual reader unavailability, malformed candidate data, and other context
+Actual reader unavailability, other malformed candidate forms, and other context
 mismatches must stop or fail a future extension before invocation. They require
-separately scoped tests; the matching, mismatching, synthetic empty-result, and
-injected reader-boundary exception cases do not establish coverage for actual
-database/network outages or those additional failures.
+separately scoped tests; matching, mismatching, synthetic empty-result, injected
+reader-boundary exception, and boolean-item rejection cases do not establish
+coverage for actual database/network outages or those additional failures.
 Keep infrastructure/setup failures distinct from the deliberately rejected
 item candidate so unrelated errors cannot be reported as proof success.
 
