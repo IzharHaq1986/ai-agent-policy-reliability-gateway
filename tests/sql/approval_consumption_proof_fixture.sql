@@ -115,4 +115,8 @@ VALUES ('30000000-0000-4000-8000-000000000016', 'approved'); -- Empty-result cas
 INSERT INTO approval_consumption_proof.approvals (approval_id, state)
 VALUES ('30000000-0000-4000-8000-000000000017', 'approved'); -- Reader-error case.
 
+-- Malformed candidate input must not revive this separately spent approval.
+INSERT INTO approval_consumption_proof.approvals (approval_id, state)
+VALUES ('30000000-0000-4000-8000-000000000018', 'approved'); -- Boolean-item case.
+
 COMMIT;

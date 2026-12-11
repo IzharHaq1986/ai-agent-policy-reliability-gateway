@@ -26,7 +26,10 @@ from gateway.postgresql_binding_receiver import (  # Persist the real prerequisi
     create_postgresql_binding_receiver,  # Keep policy and binding in one transaction.
 )
 from gateway.request_binding import build_request_binding  # Keep the fixed item bound.
-from gateway.request_snapshot import capture_request_snapshot  # Capture context once.
+from gateway.request_snapshot import (  # Reuse capture and its specific rejection.
+    RequestSnapshotValidationError,  # Distinguish malformed input from lookup failure.
+    capture_request_snapshot,  # Capture context once without normalizing input.
+)
 
 CONTENTION_APPROVAL = UUID("11111111-1111-4111-8111-111111111111")
 ROLLBACK_APPROVAL = UUID("22222222-2222-4222-8222-222222222222")
@@ -2521,3 +2524,251 @@ def test_post_start_binding_reader_exception(
     assert policy == original_policy and binding == original_binding  # No rewriting.
     assert start == original_start  # The original start remains evidence of intent.
     assert simulator_calls == []  # Finish without invocation or a terminal audit.
+
+
+def test_malformed_post_start_candidate(
+    proof_database,  # Use the existing dedicated proof writer and reader roles.
+    simulator_calls,  # Observe actual simulator entries even after reconciliation.
+    monkeypatch,  # Observe candidate-only processing after prerequisite setup.
+):
+    """Reject a boolean candidate item before policy, binding, or comparison."""
+    case_index = 18  # Reserve a separate seeded approval and fixed event identities.
+    writer, reader = (
+        proof_database  # Keep proof-role grants separate from audit grants.
+    )
+    audit_writer = os.environ.get("GATEWAY_TEST_WRITER_DSN")  # Existing audit writer.
+    audit_reader = os.environ.get("GATEWAY_TEST_READER_DSN")  # Existing read-only role.
+    assert audit_writer and audit_reader  # Missing setup must not select another DB.
+    for dsn, role in (  # Independently verify both existing audit-role connections.
+        (audit_writer, "gateway_audit_writer"),  # Never use an owner for start writes.
+        (audit_reader, "gateway_audit_reader"),  # Inspect without writer privileges.
+    ):
+        with proof_connection(dsn) as connection:  # Retain bounded SQL and lock waits.
+            assert connection.execute(  # Reject the wrong database or current role.
+                "SELECT current_database(), current_user"  # No caller SQL is accepted.
+            ).fetchone() == ("gateway_audit_test", role)  # Require the disposable DB.
+
+    approval_id = UUID(  # Match the separately seeded row for this scenario only.
+        f"30000000-0000-4000-8000-{case_index:012d}"  # Synthetic identity only.
+    )
+    execution_id = UUID(  # Use one execution reference across consumption and start.
+        f"40000000-0000-4000-8000-{case_index:012d}"  # Never replace it after an error.
+    )
+    policy_id = (
+        f"50000000-0000-4000-8000-{case_index:012d}"  # Link the real audit pair.
+    )
+    start_id = f"60000000-0000-4000-8000-{case_index:012d}"  # One original start event.
+    snapshot = capture_request_snapshot(  # Retain immutable fixed request context.
+        {  # This is synthetic fixture input, not a human approval request.
+            "tool": "fixture_store",  # Only the existing practice tool is selected.
+            "operation": "READ_ITEM",  # No operational write or external tool call.
+            "arguments": {"item_id": 1},  # Bind the same fixed item throughout.
+        },
+        principal_id="reliability-reader",  # No human authentication.
+    )
+    decision = evaluate_request(  # Reuse the existing policy rather than forge ALLOW.
+        snapshot.to_policy_request(),  # Evaluate the captured request values only.
+        principal_id=snapshot.principal_id,  # Preserve the separately supplied caller.
+    )
+    assert decision["decision"] == "ALLOW"  # A denial must stop before persistence.
+    policy = build_audit_event(  # Use the checked non-executing policy event contract.
+        decision,  # Preserve the actual policy result and its not_executed status.
+        principal_id=snapshot.principal_id,  # Correlate policy and binding context.
+        event_id=policy_id,  # Keep the scenario's exact policy-event reference.
+        occurred_at="2026-01-01T00:00:00Z",  # Synthetic time only.
+    )
+    binding = build_request_binding(  # Use the existing fixed binding contract.
+        policy_event_id=policy_id,  # Link the binding to the real saved policy event.
+        principal_id=snapshot.principal_id,  # Keep the captured caller unchanged.
+        tool=snapshot.tool,  # Match the fixed request's tool.
+        operation=snapshot.operation,  # Match the fixed read operation.
+        item_id=snapshot.item_id,  # Preserve the exact captured practice item.
+    )
+    pair_result = create_postgresql_binding_receiver(audit_writer)(policy, binding)
+    # Normal receiver return includes commit and close of the saved pair.
+    binding_acknowledged = pair_result is None  # Set only from normal completion.
+    assert (
+        binding_acknowledged is True
+    )  # Setup failure cannot become mismatch evidence.
+
+    original_policy = dict(policy)  # Preserve expected policy values before comparison.
+    original_binding = dict(binding)  # Do not derive expected data from the candidate.
+    original_context = (  # Retain immutable values captured before candidate creation.
+        snapshot.principal_id,  # Original separately supplied synthetic principal.
+        snapshot.tool,  # Original practice tool.
+        snapshot.operation,  # Original read operation.
+        snapshot.item_id,  # Original item 1, independently of the parameter candidate.
+    )
+    with proof_connection(writer) as connection:  # Retain bounded actual consumption.
+        changed = competing_claim(connection, approval_id, execution_id)  # Commit pair.
+    consumption_acknowledged = (
+        changed == 1
+    )  # Only a normal winning return confirms use.
+    assert consumption_acknowledged is True  # Rejection is a setup failure here.
+    committed = [("consumed", execution_id, execution_id, "consumed")]  # Exact pair.
+    consumption_verified = observed(reader, approval_id) == committed  # Real reader.
+    assert (
+        consumption_verified is True
+    )  # Reader/setup failure cannot count as mismatch.
+    start = build_execution_event(  # Use the original attempt's checked start schema.
+        event_id=start_id,  # Keep one original start identity throughout.
+        execution_id=str(execution_id),  # Match both verified consumption references.
+        policy_event_id=policy_id,  # Match the acknowledged original policy/binding.
+        occurred_at="2026-01-01T00:00:01Z",  # Fixed fixture time, not trusted UTC.
+        principal_id=snapshot.principal_id,  # Retain the captured caller.
+        tool=snapshot.tool,  # Retain the captured practice tool.
+        operation=snapshot.operation,  # Retain the captured read operation.
+        status="started",  # Persist intent only; no completed result is fabricated.
+        reason_code="SIMULATION_STARTED",  # Use the existing reason contract.
+    )
+    original_start = dict(start)  # Preserve the expected original start before checks.
+
+    def inspect_context(expected_starts):
+        """Require exact saved context through independent readers without repair."""
+        assert observed(reader, approval_id) == committed  # Keep both consumed IDs.
+        with proof_connection(audit_reader) as connection:  # Separate read-only role.
+            connection.row_factory = dict_row  # Compare every saved event field.
+            policies = connection.execute(  # Use the original policy identity only.
+                "SELECT * FROM gateway_audit.policy_decisions WHERE event_id = %s",
+                (policy_id,),  # The candidate cannot choose expected policy evidence.
+            ).fetchall()
+            bindings = connection.execute(  # Independently retrieve the actual binding.
+                "SELECT * FROM gateway_audit.request_bindings "  # Complete saved row.
+                "WHERE policy_event_id = %s",  # Correlate with original policy.
+                (policy_id,),  # Never replace the policy reference after rejection.
+            ).fetchall()
+            events = connection.execute(  # Detect any duplicate or terminal event.
+                "SELECT * FROM gateway_audit.execution_events WHERE execution_id = %s",
+                (str(execution_id),),  # Match the same active attempt as consumption.
+            ).fetchall()
+        assert policies == [original_policy]  # Keep the saved ALLOW and policy version.
+        assert bindings == [original_binding]  # Missing/wrong setup must fail directly.
+        assert events == expected_starts  # Require no extra start or terminal event.
+        return bindings[0]  # Return real inspected data, not a fabricated expectation.
+
+    inspect_context([])  # Confirm saved prerequisites and no existing start.
+    receiver = start_module.create_postgresql_execution_receiver(audit_writer)
+    # Configure the actual receiver without opening its connection yet.
+    start_entries = []  # Count actual calls independently of acknowledgement flags.
+
+    def observed_start(event):
+        """Observe start entry while retaining actual PostgreSQL persistence."""
+        start_entries.append(event["event_id"])  # Count even a failing receiver call.
+        return receiver(event)  # Normal return must include actual commit and close.
+
+    assert binding_acknowledged and consumption_acknowledged and consumption_verified
+    # Require every earlier gate before the single actual start delivery.
+    start_result = observed_start(start)  # No retry, alternative event, or invocation.
+    start_acknowledged = start_result is None  # Set only after normal receiver return.
+    assert start_acknowledged is True  # Unacknowledged start is a setup failure.
+    assert start_entries == [start_id]  # Exactly one start delivery on this attempt.
+    assert inspect_context([original_start]) == original_binding  # Real rows exist.
+    saved_binding = inspect_context([original_start])  # Verify saved context.
+    assert saved_binding == original_binding  # Do not use candidate claims as evidence.
+    candidate_request = {  # This malformed input must remain unchanged after rejection.
+        "tool": "fixture_store",  # Keep the supported tool to isolate the type failure.
+        "operation": "READ_ITEM",  # Keep the supported read operation.
+        "arguments": {"item_id": True},  # A boolean is not a valid integer item ID.
+    }
+    capture_entries = []  # Count actual candidate capture calls separately from setup.
+    policy_entries = []  # Observe real candidate policy entry, not status claims.
+    binding_entries = []  # Observe real candidate binding construction entry.
+    comparison_entries = []  # Reject malformed input before any item comparison.
+    real_capture = capture_request_snapshot  # Keep the existing validator unchanged.
+    real_evaluate = evaluate_request  # Preserve the original policy implementation.
+    real_build_binding = build_request_binding  # Preserve the existing binding builder.
+
+    def observed_capture(request, *, principal_id):
+        """Count candidate capture and delegate to the unchanged validator."""
+        capture_entries.append("captured")  # Count even a rejecting capture call.
+        assert request is candidate_request  # Do not accept repaired replacement input.
+        return real_capture(request, principal_id=principal_id)  # Actual validation.
+
+    def observed_policy(request, *, principal_id):
+        """Detect any candidate policy call made after failed validation."""
+        policy_entries.append("evaluated")  # Record entry even if policy would deny.
+        return real_evaluate(request, principal_id=principal_id)  # Existing evaluator.
+
+    def observed_binding(**fields):
+        """Detect any candidate binding build after failed validation."""
+        binding_entries.append("built")  # Record attempted construction independently.
+        return real_build_binding(**fields)  # Delegate actual validation.
+
+    monkeypatch.setitem(  # Restore the module function automatically after this test.
+        globals(),  # Observe calls through this test module only.
+        "capture_request_snapshot",  # Keep the original callable name.
+        observed_capture,  # Candidate calls only.
+    )
+    monkeypatch.setitem(  # Prerequisite policy evaluation has already completed.
+        globals(),  # Scope observation to the test composition.
+        "evaluate_request",  # Count only calls after prerequisite setup.
+        observed_policy,  # Candidate policy entry.
+    )
+    monkeypatch.setitem(  # Prerequisite binding persistence has already completed.
+        globals(),  # Restore automatically after this scenario.
+        "build_request_binding",  # Detect any candidate binding construction.
+        observed_binding,  # Candidate builder entry.
+    )
+    candidate_snapshot = None  # No valid candidate snapshot may be produced.
+    comparison_passed = False  # Invalid input cannot pass a saved-context comparison.
+    validation_failure = None  # Keep malformed input separate from lookup/mismatch.
+    try:  # Only the candidate capture belongs in the expected-error handler.
+        candidate_snapshot = capture_request_snapshot(  # Real capture once.
+            candidate_request,  # Never coerce True into integer 1.
+            principal_id="reliability-reader",  # Synthetic identity only.
+        )
+    except RequestSnapshotValidationError as failure:  # Catch the specific input error.
+        validation_failure = failure  # Preserve the original validator exception.
+    else:  # An accidental validator bypass must produce visible downstream counts.
+        candidate_decision = evaluate_request(  # Observe any forbidden policy entry.
+            candidate_snapshot.to_policy_request(),  # Use the returned candidate only.
+            principal_id=candidate_snapshot.principal_id,  # Preserve candidate context.
+        )
+        candidate_binding = build_request_binding(  # Observe forbidden builder entry.
+            policy_event_id=policy_id,  # Original policy identity is never replaced.
+            principal_id=candidate_snapshot.principal_id,  # Candidate principal.
+            tool=candidate_snapshot.tool,  # Returned candidate tool.
+            operation=candidate_snapshot.operation,  # Returned candidate operation.
+            item_id=candidate_snapshot.item_id,  # Never repair it from saved context.
+        )
+        comparison_entries.append("compared")  # Detect any equality evaluation entry.
+        comparison_passed = candidate_binding == saved_binding  # No invocation branch.
+        assert candidate_decision["execution_status"] == "not_executed"  # No authority.
+    assert type(validation_failure) is RequestSnapshotValidationError  # Exact category.
+    assert str(validation_failure) == "Invalid request snapshot"  # Existing message.
+    original_failure = validation_failure  # Retain the actual validator exception.
+    assert candidate_snapshot is None  # No replacement or normalized snapshot.
+    assert capture_entries == ["captured"]  # Exactly one validation attempt.
+    assert policy_entries == [] and binding_entries == []  # No downstream processing.
+    assert comparison_entries == [] and comparison_passed is False  # Gate blocked.
+    assert simulator_calls == []  # No actual fixed-simulator call.
+    assert inspect_context([original_start]) == original_binding  # Read-only diagnosis.
+    with proof_connection(writer) as later_writer:  # Probe the spent approval only.
+        assert claim(later_writer, approval_id, SECOND_EXECUTION) == 0  # Reject reuse.
+    assert inspect_context([original_start]) == original_binding  # No terminal event.
+    assert binding_acknowledged and consumption_acknowledged and consumption_verified
+    # Failed candidate capture cannot erase confirmed prerequisite operations.
+    assert start_acknowledged is True  # Keep the original normal start acknowledgement.
+    assert start_entries == [start_id]  # No new start delivery or replacement event.
+    assert validation_failure is original_failure  # No diagnostic repair or relabeling.
+    assert candidate_snapshot is None  # Later readers cannot replace failed validation.
+    assert capture_entries == ["captured"]  # No capture retry after diagnosis.
+    assert policy_entries == [] and binding_entries == []  # No late processing.
+    assert comparison_entries == [] and comparison_passed is False  # Never resume.
+    assert candidate_request == {  # Preserve the full malformed input shape.
+        "tool": "fixture_store",  # No tool substitution.
+        "operation": "READ_ITEM",  # No operation substitution.
+        "arguments": {"item_id": True},  # Keep the actual boolean, not integer 1.
+    }
+    assert candidate_request["arguments"]["item_id"] is True  # No numeric coercion.
+    assert type(candidate_request["arguments"]["item_id"]) is bool  # Retain bool type.
+    assert (  # Retain the separately captured immutable original context.
+        snapshot.principal_id,  # Original synthetic principal.
+        snapshot.tool,  # Original fixed tool.
+        snapshot.operation,  # Original operation.
+        snapshot.item_id,  # Original integer item 1.
+    ) == original_context
+    assert type(snapshot.item_id) is int  # Original context stays an actual integer.
+    assert policy == original_policy and binding == original_binding  # No rewriting.
+    assert start == original_start  # Preserve the original intent record unchanged.
+    assert simulator_calls == []  # Finish without invocation or terminal audit.
