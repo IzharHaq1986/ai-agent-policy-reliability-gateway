@@ -127,4 +127,8 @@ VALUES ('30000000-0000-4000-8000-000000000019', 'approved'); -- Format-version c
 INSERT INTO approval_consumption_proof.approvals (approval_id, state)
 VALUES ('30000000-0000-4000-8000-000000000020', 'approved'); -- Policy-reference case.
 
+-- A boolean delivered item must not be accepted as integer item 1 after start.
+INSERT INTO approval_consumption_proof.approvals (approval_id, state)
+VALUES ('30000000-0000-4000-8000-000000000021', 'approved'); -- Delivered-item type case.
+
 COMMIT;

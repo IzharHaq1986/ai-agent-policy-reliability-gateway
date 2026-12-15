@@ -2780,7 +2780,11 @@ def test_malformed_post_start_candidate(
 
 @pytest.mark.parametrize(  # Reuse identical setup while keeping outcomes explicit.
     "case_index,failure_kind",  # Keep approvals and expected gates separate.
-    [(19, "unsupported_format"), (20, "policy_reference")],  # Existing and new case.
+    [
+        (19, "unsupported_format"),  # Preserve unsupported schema rejection.
+        (20, "policy_reference"),  # Preserve structurally valid reference rejection.
+        (21, "boolean_item"),  # Reject bool before it can equal integer item 1.
+    ],
 )
 def test_post_start_binding_result_gate(
     case_index,  # Select the separate seeded approval for this scenario.
@@ -2788,7 +2792,7 @@ def test_post_start_binding_result_gate(
     proof_database,  # Use the existing dedicated proof writer and reader roles.
     simulator_calls,  # Observe actual simulator entries even after reconciliation.
 ):
-    """Reject unsupported format or wrong policy reference before item comparison."""
+    """Reject invalid delivered types or references before item comparison."""
     writer, reader = (
         proof_database  # Keep proof-role grants separate from audit grants.
     )
@@ -2963,6 +2967,14 @@ def test_post_start_binding_result_gate(
         delivered_binding["schema_version"] = 2  # Change only the unsupported format.
         altered_field = "schema_version"  # Keep the injected boundary explicit.
         altered_value = 2  # Never normalize this version after rejection.
+    elif failure_kind == "boolean_item":  # Isolate the delivered item type boundary.
+        delivered_binding["item_id"] = True  # Never coerce this flag into integer 1.
+        altered_field = "item_id"  # All other delivered fields retain original values.
+        altered_value = True  # Preserve the rejected boolean during later diagnosis.
+        assert type(original_binding["item_id"]) is int  # Verify valid saved setup.
+        assert type(delivered_binding["item_id"]) is bool  # Equality alone is unsafe.
+        assert delivered_binding["item_id"] == original_binding["item_id"]
+        # Demonstrate why unchecked equality would falsely accept this result.
     else:  # Exercise valid format with an unrelated policy reference.
         assert failure_kind == "policy_reference"  # Reject unknown scenario names.
         assert (
@@ -2994,7 +3006,7 @@ def test_post_start_binding_result_gate(
     assert expected_policy_id == policy_id == saved_binding["policy_event_id"]
     # Independently inspected original binding establishes expected policy linkage.
     assert original_start["policy_event_id"] == expected_policy_id  # Original start.
-    if failure_kind == "unsupported_format":  # Preserve the prior rejection gate.
+    if failure_kind in ("unsupported_format", "boolean_item"):  # Format/type gates.
         try:  # Only the validator belongs inside this format-error handler.
             checked_binding = observed_validation(delivered_binding)  # Validate once.
         except RequestBindingValidationError as failure:  # Specific format category.
@@ -3003,7 +3015,7 @@ def test_post_start_binding_result_gate(
             comparison_entries.append("compared")  # Count before equality runs.
             comparison_passed = candidate_binding == checked_binding  # No invocation.
         assert type(validation_failure) is RequestBindingValidationError
-        # The original case must still reject the unsupported version specifically.
+        # Each format/type case must reject through the actual shared validator.
         assert str(validation_failure) == "Invalid request binding"  # Existing error.
         assert checked_binding is None and reference_entries == []  # Stop at format.
     else:  # A policy-reference mismatch must first pass actual format validation.
@@ -3058,7 +3070,7 @@ def test_post_start_binding_result_gate(
     assert validation_failure is original_failure  # No relabeling or resumed gate.
     assert validation_entries == ["validated"]  # Exactly one real validation call.
     assert reference_failure is original_reference_failure  # No diagnostic relabeling.
-    if failure_kind == "unsupported_format":  # Retain the original absent result.
+    if failure_kind in ("unsupported_format", "boolean_item"):  # No checked result.
         assert checked_binding is None and reference_entries == []  # No later gate.
     else:  # Keep the validated copy without promoting it to a matched reference.
         assert checked_binding == delivered_before  # No reference normalization.
@@ -3073,6 +3085,11 @@ def test_post_start_binding_result_gate(
         type(delivered_binding["schema_version"]) is int
     )  # Keep the real version type.
     assert delivered_binding[altered_field] == altered_value  # Preserve injected value.
+    if failure_kind == "boolean_item":  # Detect normalization hidden by True == 1.
+        assert type(delivered_binding["item_id"]) is bool  # Original fault remains.
+        assert type(delivered_before["item_id"]) is bool  # Retained evidence too.
+        assert type(real_bindings[0]["item_id"]) is int  # Real read stays unaltered.
+        assert type(candidate_binding["item_id"]) is int  # Valid candidate stays valid.
     assert real_bindings == [original_binding]  # Original read evidence stays intact.
     assert candidate_binding == candidate_before  # Never rewrite candidate identity.
     assert candidate_request == {  # Preserve the original valid candidate input.
