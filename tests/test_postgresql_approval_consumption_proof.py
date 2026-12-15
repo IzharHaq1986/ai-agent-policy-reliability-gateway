@@ -2778,12 +2778,17 @@ def test_malformed_post_start_candidate(
     assert simulator_calls == []  # Finish without invocation or terminal audit.
 
 
-def test_unsupported_post_start_binding_format(
+@pytest.mark.parametrize(  # Reuse identical setup while keeping outcomes explicit.
+    "case_index,failure_kind",  # Keep approvals and expected gates separate.
+    [(19, "unsupported_format"), (20, "policy_reference")],  # Existing and new case.
+)
+def test_post_start_binding_result_gate(
+    case_index,  # Select the separate seeded approval for this scenario.
+    failure_kind,  # Preserve distinct format and reference failure classifications.
     proof_database,  # Use the existing dedicated proof writer and reader roles.
     simulator_calls,  # Observe actual simulator entries even after reconciliation.
 ):
-    """Reject an unsupported delivered binding format before item comparison."""
-    case_index = 19  # Reserve a separate seeded approval and fixed event identities.
+    """Reject unsupported format or wrong policy reference before item comparison."""
     writer, reader = (
         proof_database  # Keep proof-role grants separate from audit grants.
     )
@@ -2916,7 +2921,7 @@ def test_unsupported_post_start_binding_format(
     assert inspect_context([original_start]) == original_binding  # Real rows exist.
     saved_binding = inspect_context([original_start])  # Verify saved context.
     assert saved_binding == original_binding  # Do not use candidate claims as evidence.
-    candidate_request = {  # Use valid item input to isolate the saved-format failure.
+    candidate_request = {  # Keep item input valid to isolate the binding failure.
         "tool": "fixture_store",  # Preserve the supported synthetic tool.
         "operation": "READ_ITEM",  # Preserve the supported read operation.
         "arguments": {"item_id": 1},  # Matching item alone cannot bypass validation.
@@ -2952,17 +2957,28 @@ def test_unsupported_post_start_binding_format(
     delivered_binding = dict(
         real_bindings[0]
     )  # Alter only a separate lookup-result copy.
-    delivered_binding["schema_version"] = 2  # Supply an unsupported integer version.
-    phases.append("unsupported_copy_created")  # Never update the database record.
-    delivered_before = dict(
-        delivered_binding
-    )  # Preserve the rejected data as evidence.
-    assert real_bindings == [original_binding]  # The original read result is untouched.
-    assert delivered_binding == {**original_binding, "schema_version": 2}
-    # Isolate the format failure: every other delivered field remains original.
+    replacement_policy_id = "70000000-0000-4000-8000-000000000020"
+    # A distinct canonical UUID is structurally valid but has no authority here.
+    if failure_kind == "unsupported_format":  # Preserve the original version case.
+        delivered_binding["schema_version"] = 2  # Change only the unsupported format.
+        altered_field = "schema_version"  # Keep the injected boundary explicit.
+        altered_value = 2  # Never normalize this version after rejection.
+    else:  # Exercise valid format with an unrelated policy reference.
+        assert failure_kind == "policy_reference"  # Reject unknown scenario names.
+        assert (
+            replacement_policy_id != policy_id
+        )  # Never compare a reference to itself.
+        delivered_binding["policy_event_id"] = replacement_policy_id  # Copy only.
+        altered_field = "policy_event_id"  # No item or format change in this case.
+        altered_value = replacement_policy_id  # No substitute authority is persisted.
+    phases.append("altered_copy_created")  # Never update the database record.
+    delivered_before = dict(delivered_binding)  # Retain the original rejected result.
+    assert real_bindings == [original_binding]  # Original read evidence is unchanged.
+    assert delivered_binding == {**original_binding, altered_field: altered_value}
+    # Isolate one deliberate field alteration from all setup and read failures.
     validation_entries = []  # Count actual validator calls rather than status flags.
     comparison_entries = []  # Record whether equality is ever evaluated.
-    checked_binding = None  # No accepted record may be returned for version 2.
+    checked_binding = None  # Keep format acceptance separate from reference alignment.
     comparison_passed = False  # Matching item values cannot establish a valid format.
     validation_failure = None  # Keep read failures separate from format rejection.
 
@@ -2972,26 +2988,60 @@ def test_unsupported_post_start_binding_format(
         assert record is delivered_binding  # No fallback to an intact diagnostic copy.
         return validate_request_binding(record)  # Keep all existing rules unchanged.
 
-    try:  # Catch only format rejection from the actual validator, not SQL or setup.
-        checked_binding = observed_validation(delivered_binding)  # Validate once.
-    except RequestBindingValidationError as failure:  # Preserve the specific category.
-        validation_failure = failure  # Keep the original validator error intact.
-    else:  # A validator bypass must make forbidden comparison entry visible.
-        comparison_entries.append("compared")  # Record entry before equality runs.
-        comparison_passed = candidate_binding == checked_binding  # No invocation path.
-    assert type(validation_failure) is RequestBindingValidationError  # Exact category.
-    assert str(validation_failure) == "Invalid request binding"  # Existing contract.
-    original_failure = (
-        validation_failure  # Later diagnostics cannot replace this error.
-    )
+    reference_entries = []  # Observe reference alignment separately from item equality.
+    reference_failure = None  # Format errors must not masquerade as reference errors.
+    expected_policy_id = original_policy["event_id"]  # Original acknowledged policy.
+    assert expected_policy_id == policy_id == saved_binding["policy_event_id"]
+    # Independently inspected original binding establishes expected policy linkage.
+    assert original_start["policy_event_id"] == expected_policy_id  # Original start.
+    if failure_kind == "unsupported_format":  # Preserve the prior rejection gate.
+        try:  # Only the validator belongs inside this format-error handler.
+            checked_binding = observed_validation(delivered_binding)  # Validate once.
+        except RequestBindingValidationError as failure:  # Specific format category.
+            validation_failure = failure  # Retain the actual original exception.
+        else:  # A validator bypass must make forbidden comparison visible.
+            comparison_entries.append("compared")  # Count before equality runs.
+            comparison_passed = candidate_binding == checked_binding  # No invocation.
+        assert type(validation_failure) is RequestBindingValidationError
+        # The original case must still reject the unsupported version specifically.
+        assert str(validation_failure) == "Invalid request binding"  # Existing error.
+        assert checked_binding is None and reference_entries == []  # Stop at format.
+    else:  # A policy-reference mismatch must first pass actual format validation.
+        checked_binding = observed_validation(delivered_binding)  # Errors surface here.
+        assert checked_binding == delivered_before  # Valid format, wrong reference.
+        assert checked_binding is not delivered_binding  # Existing validator copies.
+        assert validation_failure is None  # Do not classify this as a format error.
+
+        def check_reference():
+            """Reject an unrelated delivered policy without repairing the record."""
+            reference_entries.append("checked")  # Count the actual gate entry once.
+            if checked_binding["policy_event_id"] != expected_policy_id:
+                # Compare against original evidence, never the delivered value itself.
+                raise LookupError("POST_START_POLICY_REFERENCE_MISMATCH")
+
+        try:  # Only reference alignment belongs in this expected-error handler.
+            check_reference()  # No SQL, close, or format validation inside the handler.
+        except LookupError as failure:  # Keep explicit identity rejection distinct.
+            reference_failure = failure  # Retain the original mismatch outcome.
+        else:  # Expose any accidental acceptance before an item equality operation.
+            comparison_entries.append("compared")  # Detect the forbidden progression.
+            comparison_passed = (
+                candidate_binding["item_id"] == checked_binding["item_id"]
+            )
+            # Matching items cannot compensate for a failed policy reference gate.
+        assert type(reference_failure) is LookupError  # Exact reference rejection.
+        assert str(reference_failure) == "POST_START_POLICY_REFERENCE_MISMATCH"
+        assert reference_entries == ["checked"]  # No retry or replacement reference.
+    original_failure = validation_failure  # Preserve format outcome during diagnosis.
+    original_reference_failure = reference_failure  # Preserve reference outcome too.
     expected_phases = [  # Require setup success before deliberate copy alteration.
         "read_verified",  # Real PostgreSQL returned the original supported record.
         "connection_closed",  # The actual read connection closed normally.
-        "unsupported_copy_created",  # Only then was the separate copy changed.
+        "altered_copy_created",  # Only then was the separate copy changed.
     ]
     assert phases == expected_phases  # No unrelated failure may satisfy this scenario.
-    assert validation_entries == ["validated"] and checked_binding is None
-    # Require one rejected validation and no normalized or fallback binding.
+    assert validation_entries == ["validated"]  # Exactly one real validation call.
+    # Each scenario stops at its own gate without a normalized or fallback binding.
     assert comparison_entries == [] and comparison_passed is False  # Never compare.
     assert simulator_calls == []  # No actual simulator entry after rejection.
     assert inspect_context([original_start]) == original_binding  # Read-only diagnosis.
@@ -2999,20 +3049,30 @@ def test_unsupported_post_start_binding_format(
         assert claim(later_writer, approval_id, SECOND_EXECUTION) == 0  # Reject reuse.
     assert inspect_context([original_start]) == original_binding  # No terminal event.
     assert binding_acknowledged and consumption_acknowledged and consumption_verified
-    # Format rejection does not undo the earlier confirmed prerequisites.
+    # Either rejection leaves the earlier confirmed prerequisites intact.
     assert start_acknowledged is True and start_entries == [start_id]  # Original start.
     assert (
         lookup_entries == [policy_id] and lookup_connection.closed
     )  # No lookup retry.
     assert phases == expected_phases  # Diagnosis cannot repeat the injection sequence.
     assert validation_failure is original_failure  # No relabeling or resumed gate.
-    assert validation_entries == ["validated"] and checked_binding is None
+    assert validation_entries == ["validated"]  # Exactly one real validation call.
+    assert reference_failure is original_reference_failure  # No diagnostic relabeling.
+    if failure_kind == "unsupported_format":  # Retain the original absent result.
+        assert checked_binding is None and reference_entries == []  # No later gate.
+    else:  # Keep the validated copy without promoting it to a matched reference.
+        assert checked_binding == delivered_before  # No reference normalization.
+        assert reference_entries == ["checked"]  # No resumed reference check.
+        assert validation_failure is None  # Keep failure classifications separate.
     # Later storage observations cannot replace the rejected result.
     assert (
         comparison_entries == [] and comparison_passed is False
     )  # No late comparison.
-    assert delivered_binding == delivered_before  # Never normalize version 2 to 1.
-    assert type(delivered_binding["schema_version"]) is int  # Retain the injected type.
+    assert delivered_binding == delivered_before  # Never repair the altered result.
+    assert (
+        type(delivered_binding["schema_version"]) is int
+    )  # Keep the real version type.
+    assert delivered_binding[altered_field] == altered_value  # Preserve injected value.
     assert real_bindings == [original_binding]  # Original read evidence stays intact.
     assert candidate_binding == candidate_before  # Never rewrite candidate identity.
     assert candidate_request == {  # Preserve the original valid candidate input.
