@@ -598,7 +598,7 @@ evidence is required for the added case.
 
 ### Unsupported post-start binding format
 
-`test_unsupported_post_start_binding_format` establishes normal policy/binding,
+The `unsupported_format` case of `test_post_start_binding_result_gate` establishes normal policy/binding,
 confirmed and independently verified consumption, and acknowledged start before
 reading the complete original binding through the real audit reader. The real
 query and normal connection close must succeed before the test constructs a
@@ -622,6 +622,39 @@ This is an injected unsupported lookup-result format, not actual database
 corruption, schema migration, or outage coverage. Existing matching controls
 remain separate. Neither a supported binding nor a passed comparison establishes
 human approval or invocation authority; this slice makes no application changes.
+
+### Post-start policy-reference mismatch
+
+The `policy_reference` case of `test_post_start_binding_result_gate` reuses the
+same prerequisite setup as the unsupported-format proof with a separate seeded
+approval and event identities. Both scenarios retain explicit, distinct gate
+outcomes; sharing setup does not merge their failure classifications.
+
+After the real original binding read and normal close, this case changes only
+`policy_event_id` in a separate delivered copy to a distinct canonical version-4
+UUID. Schema version 1 and matching item 1 remain intact. The existing binding
+validator must return a fresh checked record normally. A format error is a test
+failure here, not evidence of the intended reference mismatch.
+
+The next test-owned gate compares the checked reference against the original
+acknowledged policy event, independently inspected saved binding, and original
+start reference. It raises `POST_START_POLICY_REFERENCE_MISMATCH` on inequality
+before item comparison. A replacement reference is never written, looked up as
+new authority, or normalized into the original. Database/setup/close/format
+failures remain outside the reference-error handler.
+
+Independent reads and a zero-row reuse probe preserve the spent consumption,
+matching audit references, saved policy/binding, and original single start.
+Validation and reference checks each run once; item comparison remains unentered
+and unpassed, with no terminal event and zero simulator calls. Diagnostic reads
+cannot retry, repair, or resume the stopped gate, and both candidate and altered
+copy remain unchanged.
+
+This covers injected result substitution and test-owned reference correlation,
+not authenticated reader provenance, actual storage corruption, complete approval
+binding, or live execution authority. Matching item values and valid format alone
+do not establish authorization. Existing format rejection and matching controls
+remain required.
 
 ### Additional failure requirements and remaining gates
 
