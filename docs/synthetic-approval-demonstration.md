@@ -656,6 +656,33 @@ binding, or live execution authority. Matching item values and valid format alon
 do not establish authorization. Existing format rejection and matching controls
 remain required.
 
+### Boolean item in a post-start binding result
+
+The `boolean_item` case of `test_post_start_binding_result_gate` covers the
+lookup-result boundary separately from the malformed candidate proof. Normal
+policy/binding persistence, approval consumption and verification, and start
+acknowledgement succeed first. A real read must return the original saved binding
+and close normally before only a separate result copy's `item_id` becomes `True`.
+
+Python considers `True == 1` equal, so the test explicitly checks actual types
+rather than relying on dictionary equality to establish that the copy changed.
+The existing real binding validator must reject once with
+`RequestBindingValidationError` before reference alignment or item comparison.
+There is no coercion, fallback, retry, terminal event, or simulator call.
+
+Independent PostgreSQL reads confirm the original integer-item binding, policy,
+spent approval with consumption/audit references, and original start record remain
+intact. Reuse affects zero rows. Diagnostic reads cannot replace the rejected
+result or restart comparison; explicit type assertions detect a later conversion
+from `True` to `1` even though ordinary equality would conceal it.
+
+Real read/close failures surface outside the expected validation-error handler.
+Existing supported integer matching and mismatch controls, unsupported schema,
+policy-reference, missing-result, reader-exception, and malformed candidate proofs
+remain required. This synthetic substitution does not establish actual storage
+corruption, production outage resilience, full authorization, or live execution
+authority. Live NTS collection is not run; approval eligibility remains blocked.
+
 ### Additional failure requirements and remaining gates
 
 Actual reader unavailability, other malformed candidate forms, and other context
