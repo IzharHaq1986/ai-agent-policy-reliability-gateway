@@ -515,8 +515,8 @@ test-owned composition, not a production gate or a complete final authorization.
 
 ### Missing post-start binding result
 
-`test_missing_post_start_binding_result` adds one isolated synthetic empty-result
-case after normally acknowledged start persistence. It establishes the real saved
+The zero-result case of `test_post_start_binding_result_cardinality` retains
+the isolated synthetic empty-result case after normally acknowledged start persistence. It establishes the real saved
 policy/binding, confirmed and independently verified spent consumption, and the
 original start before faulting a separate post-start binding lookup. The lookup
 uses the existing audit reader to fetch and verify the real binding, then returns
@@ -537,6 +537,35 @@ original failure, or resume comparison. Candidate and original context stay
 unchanged. This is test-owned composition and grants no execution authority.
 New acceptance evidence is required for this added case; earlier receipts do not
 certify it.
+
+### Ambiguous post-start binding result
+
+The two-result case of `test_post_start_binding_result_cardinality` reuses the
+missing-result setup with a separate approval seed. Initial policy/binding
+persistence, confirmed and independently verified consumption, and acknowledged
+start must succeed. The real binding read must return exactly one original row
+and close normally before delivery is replaced by two separate dictionary copies.
+The real row and PostgreSQL uniqueness constraints remain unchanged.
+
+Both delivered copies are valid and match item 1. Neither matching values nor
+deduplication establish the required exact-one-result contract. One explicit
+cardinality check raises `LookupError("POST_START_BINDING_AMBIGUOUS")` before
+selecting, validating, aligning the reference of, or comparing either record.
+The empty case retains its separate `POST_START_BINDING_MISSING` rejection.
+The handler covers only cardinality; setup, query, close, and downstream errors
+cannot masquerade as the planned rejection.
+
+Independent PostgreSQL inspections preserve the policy/binding, spent approval
+and consumption/audit references, and original start. Reuse affects zero rows;
+there is no terminal event or simulator call. Gate-entry counts, delivered list
+length, copy identities and contents, and retained real singleton evidence stay
+unchanged after diagnosis. Storage inspection cannot select a result or resume
+the gate. Existing single-result matching/mismatch and other rejection controls
+remain required.
+
+This is synthetic delivery ambiguity in test-owned composition, not duplicate
+stored rows, production corruption, complete authorization, or execution authority.
+Live NTS collection is not run; approval eligibility remains blocked.
 
 ### Post-start binding reader exception
 

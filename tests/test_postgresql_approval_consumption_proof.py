@@ -2071,12 +2071,21 @@ def test_post_start_item_binding_comparison(
     assert simulator_calls == []  # End both cases before invocation or terminal audit.
 
 
-def test_missing_post_start_binding_result(
+@pytest.mark.parametrize(  # Keep missing and ambiguous results on separate approvals.
+    "case_index,result_count,expected_error",  # Require the exact failure category.
+    [
+        (16, 0, "POST_START_BINDING_MISSING"),  # Preserve the existing empty case.
+        (22, 2, "POST_START_BINDING_AMBIGUOUS"),  # Never select one of two results.
+    ],
+)
+def test_post_start_binding_result_cardinality(
+    case_index,  # Select a separately seeded ticket for each delivered result count.
+    result_count,  # Substitute only the empty or ambiguous delivery shape.
+    expected_error,  # Keep the missing and ambiguous outcomes distinct.
     proof_database,  # Use the existing dedicated proof writer and reader roles.
     simulator_calls,  # Observe actual simulator entries even after reconciliation.
 ):
-    """Stop before comparison when a synthetic binding lookup returns no evidence."""
-    case_index = 16  # Reserve a separate seeded approval and fixed event identities.
+    """Require exactly one delivered binding before selecting or checking a record."""
     writer, reader = (
         proof_database  # Keep proof-role grants separate from audit grants.
     )
@@ -2230,50 +2239,123 @@ def test_missing_post_start_binding_result(
         item_id=candidate.item_id,  # This item agrees but cannot replace evidence.
     )
     candidate_before = dict(candidate_binding)  # Detect repair or substitution.
-    lookup_entries = []  # Count only the faulted verification lookup, not diagnostics.
+    lookup_entries = []  # Count only the faulted lookup, not diagnostic reads.
+    phases = []  # Require the real read and normal close before result substitution.
+    real_results = []  # Keep actual saved evidence separate from delivered copies.
+    lookup_connections = []  # Independently verify normal connection closure.
 
-    def missing_binding_lookup():
-        """Read the real binding, then return no evidence without changing storage."""
-        lookup_entries.append(policy_id)  # Exactly one verification lookup is allowed.
-        with proof_connection(audit_reader) as connection:  # Existing read-only role.
-            connection.row_factory = dict_row  # Compare the complete persisted row.
-            rows = connection.execute(  # Exercise a real bounded PostgreSQL read.
-                "SELECT * FROM gateway_audit.request_bindings "  # Read all fields.
-                "WHERE policy_event_id = %s",  # Retain the original policy filter.
-                (policy_id,),  # Query the original policy rather than candidate input.
+    def substituted_binding_lookup():
+        """Read and close normally, then deliver synthetic result cardinality."""
+        lookup_entries.append(policy_id)  # Never choose a candidate-supplied lookup ID.
+        lookup_connection = proof_connection(audit_reader)  # Existing bounded reader.
+        lookup_connections.append(lookup_connection)  # Preserve the real handle.
+        with (
+            lookup_connection as connection
+        ):  # Let real query and close errors surface.
+            connection.row_factory = dict_row  # Inspect the complete real saved row.
+            rows = connection.execute(  # Query before any synthetic substitution.
+                "SELECT * FROM gateway_audit.request_bindings "  # No storage mutation.
+                "WHERE policy_event_id = %s",  # Keep original policy linkage.
+                (policy_id,),  # Candidate input cannot choose expected evidence.
             ).fetchall()
-        assert rows == [original_binding]  # Setup failures must surface independently.
-        return []  # Synthetic result loss only; do not delete the actual binding.
+            assert rows == [original_binding]  # Invalid setup must fail separately.
+            real_results.append(rows)  # Preserve the original single-result read.
+            phases.append("read_verified")  # Actual read succeeded before close.
+        assert (
+            lookup_connection.closed
+        )  # Close failure cannot become cardinality proof.
+        phases.append("connection_closed")  # Only normal close permits substitution.
+        delivered = [
+            dict(rows[0]) for _ in range(result_count)
+        ]  # Separate copies only.
+        phases.append("result_substituted")  # Never insert duplicates into PostgreSQL.
+        return delivered  # Empty or two-result evidence, never a repaired singleton.
 
-    delivered_bindings = missing_binding_lookup()  # Reader errors stay outside handler.
-    comparison_entries = []  # Missing evidence must block the item comparison itself.
-    comparison_passed = False  # Never infer a pass from the candidate or snapshot.
-    binding_failure = None  # Retain a distinct missing-evidence rejection.
-    try:  # Catch only the explicit missing-result rejection, not lookup/setup errors.
-        if not delivered_bindings:  # Saved evidence is required even for item 1.
-            raise LookupError("POST_START_BINDING_MISSING")  # Stable distinct outcome.
-    except LookupError as failure:  # Preserve the original missing-evidence exception.
-        binding_failure = failure  # Reconciliation must not replace this outcome.
-    else:  # A regression that invents evidence must reach visible failure assertions.
-        comparison_entries.append("compared")  # Detect any illegal comparison entry.
-        comparison_passed = candidate_binding == delivered_bindings[0]  # No invocation.
-    assert type(binding_failure) is LookupError  # Do not accept a mismatch assertion.
-    assert str(binding_failure) == "POST_START_BINDING_MISSING"  # Exact failure cause.
-    original_failure = binding_failure  # Keep the original rejected outcome identity.
-    assert delivered_bindings == []  # No fallback to candidate or original snapshot.
-    assert comparison_entries == [] and comparison_passed is False  # Gate stayed shut.
+    delivered_bindings = substituted_binding_lookup()  # Read errors stay outside catch.
+    delivered_before = [
+        dict(record) for record in delivered_bindings
+    ]  # Value evidence.
+    delivered_objects = tuple(delivered_bindings)  # Preserve each separate object too.
+    assert len(delivered_bindings) == result_count  # Confirm the actual injected shape.
+    assert delivered_bindings == [original_binding] * result_count  # Both copies match.
+    if result_count == 2:  # Matching values must not justify first-record selection.
+        assert delivered_bindings[0] is not delivered_bindings[1]  # No shared alias.
+        assert all(record is not real_results[0][0] for record in delivered_bindings)
+        # The original query record remains separate from either delivered copy.
+    cardinality_entries = []  # Count checks independently of the expected error value.
+    selection_entries = []  # Make any premature first-record selection observable.
+    validation_entries = []  # Observe real delivered-record validator entry.
+    reference_entries = []  # Observe actual policy-reference alignment entry.
+    comparison_entries = []  # Observe item equality before it is evaluated.
+    comparison_passed = False  # No selected binding can establish a match yet.
+    binding_failure = None  # Keep missing and ambiguous rejections distinct.
+
+    def check_cardinality():
+        """Reject absence or ambiguity before accessing an individual result."""
+        cardinality_entries.append("checked")  # Exactly one gate entry, no retry.
+        if len(delivered_bindings) == 0:  # Retain the existing empty-result outcome.
+            raise LookupError("POST_START_BINDING_MISSING")  # Never invent evidence.
+        if len(delivered_bindings) != 1:  # Matching duplicates remain ambiguous.
+            raise LookupError("POST_START_BINDING_AMBIGUOUS")  # Never deduplicate.
+
+    def validate_delivered(record):
+        """Observe and delegate any downstream call to the unchanged validator."""
+        validation_entries.append("validated")  # Even a rejecting call is forbidden.
+        return validate_request_binding(record)  # Real validation, no fabricated pass.
+
+    def align_reference(record):
+        """Observe downstream reference alignment against original policy evidence."""
+        reference_entries.append("checked")  # Cardinality must stop before this call.
+        if record["policy_event_id"] != original_policy["event_id"]:
+            raise LookupError("POST_START_POLICY_REFERENCE_MISMATCH")  # Separate gate.
+
+    try:  # Catch only the cardinality check, never read, close, or later errors.
+        check_cardinality()  # No record selection or downstream validation here.
+    except LookupError as failure:  # Preserve the actual cardinality rejection.
+        binding_failure = failure  # Later diagnostics cannot relabel or repair it.
+    else:  # A bypass must expose real downstream entry before any equality operation.
+        selection_entries.append("selected")  # Observe before indexing the first row.
+        checked_binding = validate_delivered(delivered_bindings[0])  # Never fallback.
+        align_reference(checked_binding)  # Match original policy before item equality.
+        comparison_entries.append("compared")  # Observe even a false comparison.
+        comparison_passed = candidate_binding["item_id"] == checked_binding["item_id"]
+        # Both synthetic copies match item 1, so equality cannot expose ambiguity.
+    assert type(binding_failure) is LookupError  # No arbitrary assertion may pass.
+    assert (
+        str(binding_failure) == expected_error
+    )  # Preserve exact missing/ambiguous cause.
+    original_failure = binding_failure  # Diagnosis must retain the original outcome.
+    assert cardinality_entries == ["checked"]  # Exactly one cardinality gate entry.
+    assert selection_entries == validation_entries == reference_entries == []
+    # Reject before selecting, validating, or aligning any delivered record.
+    assert comparison_entries == [] and comparison_passed is False  # Never compare.
     assert simulator_calls == []  # No actual fixed simulator entry.
     assert inspect_context([original_start]) == original_binding  # Read-only discovery.
     with proof_connection(writer) as later_writer:  # Probe spent state, not a retry.
         assert claim(later_writer, approval_id, SECOND_EXECUTION) == 0  # Reject reuse.
     assert inspect_context([original_start]) == original_binding  # No terminal event.
     assert binding_acknowledged and consumption_acknowledged and consumption_verified
-    # Missing post-start evidence cannot undo normally confirmed prerequisites.
+    # Rejected lookup evidence cannot undo normally confirmed prerequisites.
     assert start_acknowledged is True  # Preserve normal start delivery confirmation.
     assert start_entries == [start_id]  # No second start or replacement identity.
     assert lookup_entries == [policy_id]  # Reconciliation cannot retry verification.
     assert binding_failure is original_failure  # No diagnostic promotion or relabeling.
-    assert delivered_bindings == []  # Later real reads cannot fill the failed result.
+    assert cardinality_entries == ["checked"]  # Diagnosis cannot rerun this gate.
+    assert selection_entries == validation_entries == reference_entries == []
+    # Independent storage reads cannot advance any downstream stage.
+    assert (
+        delivered_bindings == delivered_before
+    )  # Never deduplicate or repair results.
+    assert len(delivered_bindings) == result_count  # Preserve exact delivered shape.
+    assert all(
+        current is original
+        for current, original in zip(delivered_bindings, delivered_objects, strict=True)
+    )  # No diagnostic copy may replace either rejected result object.
+    assert real_results == [[original_binding]]  # Original read is still a singleton.
+    assert len(lookup_connections) == 1 and lookup_connections[0].closed
+    # The same real lookup closed normally and was not reopened after rejection.
+    assert phases == ["read_verified", "connection_closed", "result_substituted"]
+    # Enforce injection ordering independently of the rejection exception.
     assert comparison_entries == [] and comparison_passed is False  # Never resume.
     assert candidate_binding == candidate_before  # Preserve the candidate unchanged.
     assert candidate_request == {  # Preserve its original input, not just the binding.
