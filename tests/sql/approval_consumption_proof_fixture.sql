@@ -135,4 +135,10 @@ VALUES ('30000000-0000-4000-8000-000000000021', 'approved'); -- Delivered-item t
 INSERT INTO approval_consumption_proof.approvals (approval_id, state)
 VALUES ('30000000-0000-4000-8000-000000000022', 'approved'); -- Ambiguous-result case.
 
+-- Successful cardinality must still distinguish item matching from item mismatch.
+INSERT INTO approval_consumption_proof.approvals (approval_id, state)
+VALUES
+    ('30000000-0000-4000-8000-000000000023', 'approved'), -- Singleton matching item.
+    ('30000000-0000-4000-8000-000000000024', 'approved'); -- Singleton mismatched item.
+
 COMMIT;
