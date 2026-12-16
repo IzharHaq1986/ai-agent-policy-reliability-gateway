@@ -131,4 +131,8 @@ VALUES ('30000000-0000-4000-8000-000000000020', 'approved'); -- Policy-reference
 INSERT INTO approval_consumption_proof.approvals (approval_id, state)
 VALUES ('30000000-0000-4000-8000-000000000021', 'approved'); -- Delivered-item type case.
 
+-- Multiple delivered copies must not revive this separately spent approval.
+INSERT INTO approval_consumption_proof.approvals (approval_id, state)
+VALUES ('30000000-0000-4000-8000-000000000022', 'approved'); -- Ambiguous-result case.
+
 COMMIT;
