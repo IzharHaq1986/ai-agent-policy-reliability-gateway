@@ -567,6 +567,36 @@ This is synthetic delivery ambiguity in test-owned composition, not duplicate
 stored rows, production corruption, complete authorization, or execution authority.
 Live NTS collection is not run; approval eligibility remains blocked.
 
+### Single-result controls through the cardinality gate
+
+The single-result cases of `test_post_start_binding_result_cardinality` use the
+same lookup, exact-one check, selection, real binding validator, reference
+alignment, and item comparison as the missing/ambiguous cases. Separate approval
+seeds isolate a matching item-1 candidate and a mismatching item-2 candidate;
+both valid candidates pass the existing real policy while the saved binding
+continues to identify item 1.
+
+Normal persistence, confirmed and independently verified consumption, start
+acknowledgement, real singleton read, and normal connection close precede delivery
+of one separate unchanged binding copy. Both controls require exactly one entry
+at every processing stage in that order. The validator must receive that delivered
+record and return its own fresh checked copy; reference alignment uses original
+acknowledged policy/start evidence. Item equality returns True for item 1 and
+False for item 2. A singleton or policy ALLOW cannot fabricate a match.
+
+The zero- and two-result cases retain their exact LookupError messages, absent
+checked result, and zero downstream stage entries. Real setup/read/close errors
+and later validation/reference errors remain outside the cardinality handler.
+Independent PostgreSQL reads preserve the spent approval and consumption/audit
+references, original policy/binding, and original start in all four cases; reuse
+affects zero rows. Diagnostic reads cannot repeat processing, replace delivered
+or checked objects, normalize items, or change comparison outcomes.
+
+All four cases require zero terminal events and simulator calls. A matching
+comparison establishes only this synthetic check, not dispatch authority. These
+test-owned controls do not establish production resilience or complete human or
+end-to-end authorization. Live NTS collection is not run; approval remains blocked.
+
 ### Post-start binding reader exception
 
 `test_post_start_binding_reader_exception` adds one isolated synthetic reader
