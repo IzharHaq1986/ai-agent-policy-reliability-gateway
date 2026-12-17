@@ -141,4 +141,8 @@ VALUES
     ('30000000-0000-4000-8000-000000000023', 'approved'), -- Singleton matching item.
     ('30000000-0000-4000-8000-000000000024', 'approved'); -- Singleton mismatched item.
 
+-- Reserve a separate approval for a matching binding followed by final policy DENY.
+INSERT INTO approval_consumption_proof.approvals (approval_id, state)
+VALUES ('30000000-0000-4000-8000-000000000025', 'approved');
+
 COMMIT;
