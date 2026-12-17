@@ -597,6 +597,20 @@ comparison establishes only this synthetic check, not dispatch authority. These
 test-owned controls do not establish production resilience or complete human or
 end-to-end authorization. Live NTS collection is not run; approval remains blocked.
 
+### Final policy denial after a matching binding
+
+The synthetic dispatch proof first obtains a real policy ALLOW, persists its
+binding, confirms consumption and start, and verifies that the delivered binding
+matches. A test evaluator then returns DENY for the same captured request and
+principal. It runs once, after comparison, and prevents entry into the simulator.
+Unexpected evaluation errors propagate separately from the explicit denial.
+
+Read-only PostgreSQL checks confirm that the original policy, binding, spent
+approval, audit references and start record are preserved. A separate reuse probe
+changes zero rows. The start remains the only execution event. This AI-assisted
+test isolates the final policy decision boundary. Live policy reload, dispatch
+timing and complete runtime authorization remain open.
+
 ### Post-start binding reader exception
 
 `test_post_start_binding_reader_exception` adds one isolated synthetic reader
