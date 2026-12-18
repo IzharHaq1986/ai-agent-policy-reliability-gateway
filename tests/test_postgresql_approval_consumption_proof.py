@@ -2072,13 +2072,17 @@ def test_post_start_item_binding_comparison(
 
 
 @pytest.mark.parametrize(  # Isolate rejected and single-result controls by approval.
-    "case_index,result_count,candidate_item,expected_error,expected_match,final_deny",
+    (
+        "case_index,result_count,candidate_item,expected_error,"
+        "expected_match,final_policy_outcome"
+    ),
     [
-        (16, 0, 1, "POST_START_BINDING_MISSING", False, False),  # Missing result.
-        (22, 2, 1, "POST_START_BINDING_AMBIGUOUS", False, False),  # Ambiguous result.
-        (23, 1, 1, None, True, False),  # Compare matching item only.
-        (24, 1, 2, None, False, False),  # A singleton does not imply the item matches.
-        (25, 1, 1, None, True, True),  # Matching binding meets a fresh policy DENY.
+        (16, 0, 1, "POST_START_BINDING_MISSING", False, None),  # Missing result.
+        (22, 2, 1, "POST_START_BINDING_AMBIGUOUS", False, None),  # Ambiguous result.
+        (23, 1, 1, None, True, None),  # Compare matching item only.
+        (24, 1, 2, None, False, None),  # A singleton does not imply the item matches.
+        (25, 1, 1, None, True, "deny"),  # Matching binding meets a fresh policy DENY.
+        (26, 1, 1, None, True, "exception"),  # Evaluator fails after match.
     ],
 )
 def test_post_start_binding_result_cardinality(
@@ -2087,7 +2091,7 @@ def test_post_start_binding_result_cardinality(
     candidate_item,  # Vary the candidate independently of the original saved item 1.
     expected_error,  # Retain exact rejection categories or normal cardinality return.
     expected_match,  # Distinguish reaching comparison from comparing equal.
-    final_deny,  # Only the new case exercises the final policy boundary.
+    final_policy_outcome,  # Select denial or evaluator failure after a match.
     proof_database,  # Use the existing dedicated proof writer and reader roles.
     simulator_calls,  # Observe actual simulator entries even after reconciliation.
 ):
@@ -2372,12 +2376,19 @@ def test_post_start_binding_result_cardinality(
     assert gate_trace == expected_trace  # Detect reordered or repeated stage entries.
     final_policy_entries = []  # Observe each final evaluation request independently.
 
+    class FinalPolicyEvaluationError(RuntimeError):
+        """Identify the injected evaluator fault independently of policy denial."""
+
+    evaluator_fault = FinalPolicyEvaluationError("Injected evaluator failure")
+
     def evaluate_final_policy(request, *, principal_id):
-        """Simulate a changed policy decision for the same captured request."""
+        """Simulate the selected result for the same captured request."""
         gate_trace.append("final_policy")  # Record entry after the binding comparison.
         final_policy_entries.append((request, principal_id))  # Capture evaluated input.
         assert request == snapshot.to_policy_request()  # Recheck the original request.
         assert principal_id == snapshot.principal_id  # Keep the original principal.
+        if final_policy_outcome == "exception":
+            raise evaluator_fault  # Fail before delivering a decision.
         return {
             "decision": "DENY",  # Deliberate test response at the policy boundary.
             "reason_code": "NOT_AUTHORIZED",  # Use the existing policy result contract.
@@ -2385,8 +2396,8 @@ def test_post_start_binding_result_cardinality(
             "execution_status": "not_executed",  # Evaluation has no tool effects.
         }
 
-    if final_deny:  # Keep all earlier control cases at their existing stop points.
-        assert comparison_passed is True  # A mismatch must never satisfy this proof.
+    def dispatch_after_final_policy():
+        """Attempt synthetic dispatch only after the final evaluator returns ALLOW."""
         final_decision = evaluate_final_policy(
             snapshot.to_policy_request(),  # Retain the captured request for recheck.
             principal_id=snapshot.principal_id,  # Retain the captured caller.
@@ -2398,13 +2409,23 @@ def test_post_start_binding_result_cardinality(
             )
         else:
             dispatch_outcome = "blocked_by_final_policy"  # Preserve the distinct stop.
-        expected_trace.append("final_policy")  # Require evaluation after comparison.
-        assert (
-            final_decision["decision"] == "DENY"
-        )  # Explicit decision, never an error.
-        assert dispatch_outcome == "blocked_by_final_policy"  # No outcome fabricated.
-        saved_final_decision = dict(final_decision)  # Retain denial evidence.
-        assert gate_trace == expected_trace  # Confirm the final step occurred once.
+        return final_decision, dispatch_outcome  # Return only after evaluation.
+
+    if final_policy_outcome is not None:
+        assert comparison_passed is True  # Final evaluation requires a matching item.
+        if final_policy_outcome == "exception":
+            with pytest.raises(FinalPolicyEvaluationError) as evaluation_failure:
+                dispatch_after_final_policy()  # Observe the raised fault.
+            assert (
+                evaluation_failure.value is evaluator_fault
+            )  # Require the same fault.
+        else:
+            final_decision, dispatch_outcome = dispatch_after_final_policy()
+            assert final_decision["decision"] == "DENY"  # Require a returned denial.
+            assert dispatch_outcome == "blocked_by_final_policy"
+            saved_final_decision = dict(final_decision)  # Retain denial evidence.
+        expected_trace.append("final_policy")
+        assert gate_trace == expected_trace  # Final evaluation follows comparison once.
     original_failure = binding_failure  # Diagnosis must retain the original outcome.
     original_comparison = comparison_passed  # Inspection must not recompute equality.
     original_checked = checked_binding  # No later inspection copy may replace it.
@@ -2445,16 +2466,15 @@ def test_post_start_binding_result_cardinality(
     assert phases == ["read_verified", "connection_closed", "result_substituted"]
     # Enforce injection ordering independently of the rejection exception.
     assert gate_trace == expected_trace  # Neither rejection nor comparison may resume.
-    if final_deny:  # Diagnosis cannot reopen the attempt or overwrite the denial.
+    if final_policy_outcome is not None:  # Diagnosis cannot reopen either attempt.
         assert final_policy_entries == [
             (snapshot.to_policy_request(), snapshot.principal_id)
         ]  # Exactly one evaluation for the original request and caller.
-        assert (
-            final_decision == saved_final_decision
-        )  # Preserve the final policy result.
-        assert (
-            dispatch_outcome == "blocked_by_final_policy"
-        )  # Preserve the stop reason.
+        if final_policy_outcome == "exception":
+            assert evaluation_failure.value is evaluator_fault
+        else:
+            assert final_decision == saved_final_decision  # Preserve the final result.
+            assert dispatch_outcome == "blocked_by_final_policy"
     else:
         assert final_policy_entries == []  # Earlier controls stop before final policy.
     assert candidate_binding == candidate_before  # Preserve the candidate unchanged.
