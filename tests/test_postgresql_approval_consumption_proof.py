@@ -2207,7 +2207,10 @@ def test_post_start_binding_result_cardinality(
             ).fetchall()
         assert policies == [original_policy]  # Keep the saved ALLOW and policy version.
         assert bindings == [original_binding]  # Missing/wrong setup must fail directly.
-        assert events == expected_starts  # Require no extra start or terminal event.
+        # Compare exact rows without relying on PostgreSQL return order.
+        assert sorted(events, key=lambda row: row["event_id"]) == sorted(
+            expected_starts, key=lambda row: row["event_id"]
+        )
         return bindings[0]  # Return real inspected data, not a fabricated expectation.
 
     inspect_context([])  # Confirm saved prerequisites and no existing start.
@@ -2400,6 +2403,8 @@ def test_post_start_binding_result_cardinality(
             "execution_status": "not_executed",  # Evaluation has no tool effects.
         }
 
+    expected_events = [original_start]  # Start is the only event before dispatch.
+
     def dispatch_after_final_policy():
         """Attempt synthetic dispatch only after the final evaluator returns ALLOW."""
         final_decision = evaluate_final_policy(
@@ -2407,7 +2412,27 @@ def test_post_start_binding_result_cardinality(
             principal_id=snapshot.principal_id,  # Retain the captured caller.
         )
         if final_decision["decision"] == "ALLOW":  # Exercise the guarded call site.
-            fixture_simulator.simulate_read_item(snapshot.item_id)  # Spy detects entry.
+            result = fixture_simulator.simulate_read_item(snapshot.item_id)
+            assert result == {
+                "item_id": original_binding["item_id"],
+                "label": f"Synthetic item {original_binding['item_id']}",
+            }
+            # An independent read must still show only the start after the return.
+            assert inspect_context([original_start]) == original_binding
+            completion = build_execution_event(
+                event_id=f"61000000-0000-4000-8000-{case_index:012d}",
+                execution_id=original_start["execution_id"],
+                policy_event_id=original_policy["event_id"],
+                occurred_at="2026-01-01T00:00:02Z",
+                principal_id=snapshot.principal_id,
+                tool=snapshot.tool,
+                operation=snapshot.operation,
+                status="completed",
+                reason_code="SIMULATION_COMPLETED",
+            )
+            expected_completion = dict(completion)  # Preserve expected row contents.
+            assert receiver(completion) is None  # Require commit acknowledgement.
+            expected_events.append(expected_completion)
             dispatch_outcome = "invoked"  # Record synthetic progression.
         else:
             dispatch_outcome = "blocked_by_final_policy"  # Preserve the distinct stop.
@@ -2430,6 +2455,7 @@ def test_post_start_binding_result_cardinality(
             if final_policy_outcome == "allow":
                 assert final_decision["decision"] == "ALLOW"
                 assert dispatch_outcome == "invoked"
+                assert len(expected_events) == 2  # Require start and completion.
             else:
                 assert final_decision["decision"] == "DENY"
                 assert dispatch_outcome == "blocked_by_final_policy"
@@ -2440,10 +2466,10 @@ def test_post_start_binding_result_cardinality(
     original_comparison = comparison_passed  # Inspection must not recompute equality.
     original_checked = checked_binding  # No later inspection copy may replace it.
     assert simulator_calls == expected_calls  # Verify the actual simulator calls.
-    assert inspect_context([original_start]) == original_binding  # Read-only discovery.
+    assert inspect_context(expected_events) == original_binding  # Read committed rows.
     with proof_connection(writer) as later_writer:  # Probe spent state, not a retry.
         assert claim(later_writer, approval_id, SECOND_EXECUTION) == 0  # Reject reuse.
-    assert inspect_context([original_start]) == original_binding  # No terminal event.
+    assert inspect_context(expected_events) == original_binding  # Check after claim.
     assert binding_acknowledged and consumption_acknowledged and consumption_verified
     # Neither rejection nor a comparison result can undo confirmed prerequisites.
     assert start_acknowledged is True  # Preserve normal start delivery confirmation.
