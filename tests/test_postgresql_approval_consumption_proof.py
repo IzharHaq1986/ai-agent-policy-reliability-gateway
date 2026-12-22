@@ -2083,6 +2083,7 @@ def test_post_start_item_binding_comparison(
         (24, 1, 2, None, False, None),  # A singleton does not imply the item matches.
         (25, 1, 1, None, True, "deny"),  # Matching binding meets a fresh policy DENY.
         (26, 1, 1, None, True, "exception"),  # Evaluator fails after match.
+        (27, 1, 1, None, True, "allow"),  # Permit one synthetic invocation.
     ],
 )
 def test_post_start_binding_result_cardinality(
@@ -2091,7 +2092,7 @@ def test_post_start_binding_result_cardinality(
     candidate_item,  # Vary the candidate independently of the original saved item 1.
     expected_error,  # Retain exact rejection categories or normal cardinality return.
     expected_match,  # Distinguish reaching comparison from comparing equal.
-    final_policy_outcome,  # Select denial or evaluator failure after a match.
+    final_policy_outcome,  # Choose the final evaluator outcome after a match.
     proof_database,  # Use the existing dedicated proof writer and reader roles.
     simulator_calls,  # Observe actual simulator entries even after reconciliation.
 ):
@@ -2387,8 +2388,11 @@ def test_post_start_binding_result_cardinality(
         final_policy_entries.append((request, principal_id))  # Capture evaluated input.
         assert request == snapshot.to_policy_request()  # Recheck the original request.
         assert principal_id == snapshot.principal_id  # Keep the original principal.
+        assert simulator_calls == []  # Evaluation must precede invocation.
         if final_policy_outcome == "exception":
             raise evaluator_fault  # Fail before delivering a decision.
+        if final_policy_outcome == "allow":
+            return dict(decision)  # Deliver ALLOW through the final evaluator.
         return {
             "decision": "DENY",  # Deliberate test response at the policy boundary.
             "reason_code": "NOT_AUTHORIZED",  # Use the existing policy result contract.
@@ -2404,13 +2408,15 @@ def test_post_start_binding_result_cardinality(
         )
         if final_decision["decision"] == "ALLOW":  # Exercise the guarded call site.
             fixture_simulator.simulate_read_item(snapshot.item_id)  # Spy detects entry.
-            dispatch_outcome = (
-                "invoked"  # Mark forbidden progression if the gate slips.
-            )
+            dispatch_outcome = "invoked"  # Record synthetic progression.
         else:
             dispatch_outcome = "blocked_by_final_policy"  # Preserve the distinct stop.
         return final_decision, dispatch_outcome  # Return only after evaluation.
 
+    # Expect one call with the independently established saved item.
+    expected_calls = (
+        [original_binding["item_id"]] if final_policy_outcome == "allow" else []
+    )
     if final_policy_outcome is not None:
         assert comparison_passed is True  # Final evaluation requires a matching item.
         if final_policy_outcome == "exception":
@@ -2421,15 +2427,19 @@ def test_post_start_binding_result_cardinality(
             )  # Require the same fault.
         else:
             final_decision, dispatch_outcome = dispatch_after_final_policy()
-            assert final_decision["decision"] == "DENY"  # Require a returned denial.
-            assert dispatch_outcome == "blocked_by_final_policy"
-            saved_final_decision = dict(final_decision)  # Retain denial evidence.
+            if final_policy_outcome == "allow":
+                assert final_decision["decision"] == "ALLOW"
+                assert dispatch_outcome == "invoked"
+            else:
+                assert final_decision["decision"] == "DENY"
+                assert dispatch_outcome == "blocked_by_final_policy"
+            saved_final_result = final_decision.copy(), dispatch_outcome
         expected_trace.append("final_policy")
         assert gate_trace == expected_trace  # Final evaluation follows comparison once.
     original_failure = binding_failure  # Diagnosis must retain the original outcome.
     original_comparison = comparison_passed  # Inspection must not recompute equality.
     original_checked = checked_binding  # No later inspection copy may replace it.
-    assert simulator_calls == []  # No actual fixed simulator entry.
+    assert simulator_calls == expected_calls  # Verify the actual simulator calls.
     assert inspect_context([original_start]) == original_binding  # Read-only discovery.
     with proof_connection(writer) as later_writer:  # Probe spent state, not a retry.
         assert claim(later_writer, approval_id, SECOND_EXECUTION) == 0  # Reject reuse.
@@ -2473,8 +2483,7 @@ def test_post_start_binding_result_cardinality(
         if final_policy_outcome == "exception":
             assert evaluation_failure.value is evaluator_fault
         else:
-            assert final_decision == saved_final_decision  # Preserve the final result.
-            assert dispatch_outcome == "blocked_by_final_policy"
+            assert (final_decision, dispatch_outcome) == saved_final_result
     else:
         assert final_policy_entries == []  # Earlier controls stop before final policy.
     assert candidate_binding == candidate_before  # Preserve the candidate unchanged.
@@ -2491,7 +2500,7 @@ def test_post_start_binding_result_cardinality(
     ) == original_context
     assert policy == original_policy and binding == original_binding  # No rewriting.
     assert start == original_start  # Original start remains evidence of intent only.
-    assert simulator_calls == []  # Finish without invocation or a terminal audit.
+    assert simulator_calls == expected_calls  # Reconciliation adds no calls.
 
 
 def test_post_start_binding_reader_exception(
