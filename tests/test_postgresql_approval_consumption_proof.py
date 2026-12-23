@@ -2084,6 +2084,7 @@ def test_post_start_item_binding_comparison(
         (25, 1, 1, None, True, "deny"),  # Matching binding meets a fresh policy DENY.
         (26, 1, 1, None, True, "exception"),  # Evaluator fails after match.
         (27, 1, 1, None, True, "allow"),  # Permit one synthetic invocation.
+        (28, 1, 1, None, True, "allow_lost_ack"),  # Commit, then lose receipt.
     ],
 )
 def test_post_start_binding_result_cardinality(
@@ -2385,6 +2386,15 @@ def test_post_start_binding_result_cardinality(
 
     evaluator_fault = FinalPolicyEvaluationError("Injected evaluator failure")
 
+    class CompletionAcknowledgementLost(RuntimeError):
+        """Represent the injected loss after normal receiver return."""
+
+    acknowledgement_fault = CompletionAcknowledgementLost(
+        "Injected loss of completion acknowledgement"
+    )
+    completion_entries = []  # Count actual delivery attempts.
+    completion_committed = []  # Count normal receiver returns.
+
     def evaluate_final_policy(request, *, principal_id):
         """Simulate the selected result for the same captured request."""
         gate_trace.append("final_policy")  # Record entry after the binding comparison.
@@ -2394,7 +2404,7 @@ def test_post_start_binding_result_cardinality(
         assert simulator_calls == []  # Evaluation must precede invocation.
         if final_policy_outcome == "exception":
             raise evaluator_fault  # Fail before delivering a decision.
-        if final_policy_outcome == "allow":
+        if final_policy_outcome in ("allow", "allow_lost_ack"):
             return dict(decision)  # Deliver ALLOW through the final evaluator.
         return {
             "decision": "DENY",  # Deliberate test response at the policy boundary.
@@ -2431,8 +2441,12 @@ def test_post_start_binding_result_cardinality(
                 reason_code="SIMULATION_COMPLETED",
             )
             expected_completion = dict(completion)  # Preserve expected row contents.
+            completion_entries.append(completion["event_id"])
             assert receiver(completion) is None  # Require commit acknowledgement.
+            completion_committed.append(completion["event_id"])
             expected_events.append(expected_completion)
+            if final_policy_outcome == "allow_lost_ack":
+                raise acknowledgement_fault  # Commit and close already succeeded.
             dispatch_outcome = "invoked"  # Record synthetic progression.
         else:
             dispatch_outcome = "blocked_by_final_policy"  # Preserve the distinct stop.
@@ -2440,7 +2454,9 @@ def test_post_start_binding_result_cardinality(
 
     # Expect one call with the independently established saved item.
     expected_calls = (
-        [original_binding["item_id"]] if final_policy_outcome == "allow" else []
+        [original_binding["item_id"]]
+        if final_policy_outcome in ("allow", "allow_lost_ack")
+        else []
     )
     if final_policy_outcome is not None:
         assert comparison_passed is True  # Final evaluation requires a matching item.
@@ -2450,6 +2466,11 @@ def test_post_start_binding_result_cardinality(
             assert (
                 evaluation_failure.value is evaluator_fault
             )  # Require the same fault.
+        elif final_policy_outcome == "allow_lost_ack":
+            with pytest.raises(CompletionAcknowledgementLost) as receipt_failure:
+                dispatch_after_final_policy()  # Require the injected fault.
+            assert receipt_failure.value is acknowledgement_fault
+            assert len(expected_events) == 2  # Preserve committed completion.
         else:
             final_decision, dispatch_outcome = dispatch_after_final_policy()
             if final_policy_outcome == "allow":
@@ -2466,6 +2487,9 @@ def test_post_start_binding_result_cardinality(
     original_comparison = comparison_passed  # Inspection must not recompute equality.
     original_checked = checked_binding  # No later inspection copy may replace it.
     assert simulator_calls == expected_calls  # Verify the actual simulator calls.
+    expected_completion_ids = [event["event_id"] for event in expected_events[1:]]
+    assert completion_entries == expected_completion_ids  # No delivery retry.
+    assert completion_committed == expected_completion_ids  # Receiver returned.
     assert inspect_context(expected_events) == original_binding  # Read committed rows.
     with proof_connection(writer) as later_writer:  # Probe spent state, not a retry.
         assert claim(later_writer, approval_id, SECOND_EXECUTION) == 0  # Reject reuse.
@@ -2508,6 +2532,8 @@ def test_post_start_binding_result_cardinality(
         ]  # Exactly one evaluation for the original request and caller.
         if final_policy_outcome == "exception":
             assert evaluation_failure.value is evaluator_fault
+        elif final_policy_outcome == "allow_lost_ack":
+            assert receipt_failure.value is acknowledgement_fault
         else:
             assert (final_decision, dispatch_outcome) == saved_final_result
     else:
@@ -2527,6 +2553,9 @@ def test_post_start_binding_result_cardinality(
     assert policy == original_policy and binding == original_binding  # No rewriting.
     assert start == original_start  # Original start remains evidence of intent only.
     assert simulator_calls == expected_calls  # Reconciliation adds no calls.
+    expected_completion_ids = [event["event_id"] for event in expected_events[1:]]
+    assert completion_entries == expected_completion_ids  # No delivery retry.
+    assert completion_committed == expected_completion_ids  # Receiver returned.
 
 
 def test_post_start_binding_reader_exception(
