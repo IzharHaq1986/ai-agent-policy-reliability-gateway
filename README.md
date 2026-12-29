@@ -43,13 +43,15 @@ component tests does not establish end-to-end approval or production readiness.
 | Explicit simulator | An opt-in Python executor invokes only the fixed synthetic simulator after internal policy evaluation and required policy/binding and start-audit acknowledgements; terminal evidence gates returned outcomes | Not connected to HTTP or startup. This existing synthetic read requires no per-request approval and is separate from the future approval-required path. |
 | Audit and evidence | PostgreSQL policy decisions, request bindings, execution events, result validation, and synthetic evidence packaging | Synthetic provenance is unsigned; consistency does not establish authentic origin, independent freshness, or actual invocation. |
 | Protected request context | Request-instance storage protected against application-role edits/deletion, policy-event links, an internal request writer, and a receiver that compares protected values and commits decision/binding/link together | These internal components do not authenticate requester identity or implement approval-backed runtime orchestration. |
+| Protected request submission | Separate opt-in authenticated HTTP request capture with required audit acknowledgement and protected persistence | Stores request context only; no pending approval, expiry, or execution. See [submission setup and failure handling](docs/protected-request-submission.md). |
 | Pending approval storage | Migration 007 stores pending revision 1 with matching creation evidence; deferred constraints prevent either half from committing alone | No runtime pending creation operation, human decision persistence, consumption operation, or complete approval lifecycle is enabled. |
 | Supervision and timing | Separate bounded capture, evidence serialization/publication, container-watchdog, identity, protocol, transport, timeout, and readiness building blocks have focused proofs | Full watchdog health supervision, the proposed cross-process bootstrap context exchange, and a live NTS controller remain unimplemented. |
 
 The synthetic approval-request descriptor and exact-match helper validate the
 request ID and captured values against separately supplied expected context.
-They grant no approval and are not wired into the HTTP API or executor. The
-standalone approval state helper checks allowed state pairs only; it changes no
+They grant no approval. Opt-in request submission reuses snapshot and protected
+writer validation without enabling an approval-backed executor. The standalone
+approval state helper checks allowed state pairs only; it changes no
 record and checks neither identity nor expiry.
 
 Protected request and link storage is defined in migrations 004–006. The
