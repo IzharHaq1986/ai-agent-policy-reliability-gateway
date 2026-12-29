@@ -10,6 +10,7 @@ simulator. Detailed contracts and operating instructions remain in the
 | --- | --- | --- |
 | `gateway.api.create_app()` | Configured Bearer credential; API assigns the fixed principal after authentication | HTTP policy evaluation; audit delivery disabled unless trusted code supplies a sink |
 | `gateway.api_startup.create_postgresql_app()` | Configured Bearer credential and PostgreSQL connection settings | Same non-executing HTTP API, with required policy-audit delivery |
+| `gateway.request_submission_startup.create_request_submission_app()` | Existing service credential, separate audit/request writer settings, explicit adapter version | Adds opt-in protected request capture; no pending approval or execution |
 | `gateway.simulator_execution.create_simulator_executor(conninfo)` | Trusted connection settings and separately supplied principal | Explicit Python execution of the fixed synthetic simulator behind required audit gates |
 | `gateway.simulator_evidence.create_simulator_evidence_executor(conninfo)` | Same trusted Python calling context | Calls the audited executor once and packages its returned result with outcome-dependent provenance |
 
