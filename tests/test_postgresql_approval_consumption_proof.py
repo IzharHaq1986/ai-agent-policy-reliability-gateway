@@ -2085,6 +2085,7 @@ def test_post_start_item_binding_comparison(
         (26, 1, 1, None, True, "exception"),  # Evaluator fails after match.
         (27, 1, 1, None, True, "allow"),  # Permit one synthetic invocation.
         (28, 1, 1, None, True, "allow_lost_ack"),  # Commit, then lose receipt.
+        (29, 1, 1, None, True, "allow_rollback"),  # Undo completion after INSERT.
     ],
 )
 def test_post_start_binding_result_cardinality(
@@ -2096,6 +2097,7 @@ def test_post_start_binding_result_cardinality(
     final_policy_outcome,  # Choose the final evaluator outcome after a match.
     proof_database,  # Use the existing dedicated proof writer and reader roles.
     simulator_calls,  # Observe actual simulator entries even after reconciliation.
+    monkeypatch,  # Scope the wrapper to completion delivery.
 ):
     """Require exactly one delivered binding before selecting or checking a record."""
     writer, reader = (
@@ -2404,7 +2406,7 @@ def test_post_start_binding_result_cardinality(
         assert simulator_calls == []  # Evaluation must precede invocation.
         if final_policy_outcome == "exception":
             raise evaluator_fault  # Fail before delivering a decision.
-        if final_policy_outcome in ("allow", "allow_lost_ack"):
+        if final_policy_outcome in ("allow", "allow_lost_ack", "allow_rollback"):
             return dict(decision)  # Deliver ALLOW through the final evaluator.
         return {
             "decision": "DENY",  # Deliberate test response at the policy boundary.
@@ -2414,6 +2416,66 @@ def test_post_start_binding_result_cardinality(
         }
 
     expected_events = [original_start]  # Start is the only event before dispatch.
+
+    rollback_fault = RuntimeError("Injected completion pre-commit failure")
+    rollback_phases = []  # Record actual database operations.
+    rollback_connections = []  # Inspect the receiver-owned connection.
+    real_connect = psycopg.connect  # Restore ordinary reads after delivery.
+
+    class CompletionRollbackConnection:
+        """Observe real INSERT, rollback, and close before commit."""
+
+        def __init__(self, connection):
+            self.connection = connection
+
+        @property
+        def isolation_level(self):
+            return self.connection.isolation_level
+
+        @isolation_level.setter
+        def isolation_level(self, value):
+            self.connection.isolation_level = value
+
+        def execute(self, statement, params=None):
+            result = self.connection.execute(statement, params)
+            if statement == start_module._INSERT:
+                assert params[9] == "completed"
+                assert self.connection.info.transaction_status == (
+                    psycopg.pq.TransactionStatus.INTRANS
+                )
+                rollback_phases.append("insert_returned")
+                raise rollback_fault  # The INSERT succeeded, but commit has not run.
+            return result
+
+        def commit(self):
+            rollback_phases.append("commit_entered")  # Any commit fails this proof.
+            self.connection.commit()
+
+        def rollback(self):
+            self.connection.rollback()
+            assert self.connection.info.transaction_status == (
+                psycopg.pq.TransactionStatus.IDLE
+            )
+            rollback_phases.append("rollback_returned")
+
+        def close(self):
+            self.connection.close()
+            assert self.connection.closed
+            rollback_phases.append("close_returned")
+
+    def completion_connect(conninfo, **kwargs):
+        assert conninfo == audit_writer  # Wrap only the completion writer.
+        connection = real_connect(conninfo, **kwargs)
+        rollback_connections.append(connection)
+        rollback_phases.append("connected")
+        return CompletionRollbackConnection(connection)
+
+    def deliver_completion(event):
+        if final_policy_outcome == "allow_rollback":
+            with monkeypatch.context() as patch:
+                patch.setattr(start_module.psycopg, "connect", completion_connect)
+                return receiver(event)  # The real receiver owns rollback and close.
+        return receiver(event)
 
     def dispatch_after_final_policy():
         """Attempt synthetic dispatch only after the final evaluator returns ALLOW."""
@@ -2442,7 +2504,7 @@ def test_post_start_binding_result_cardinality(
             )
             expected_completion = dict(completion)  # Preserve expected row contents.
             completion_entries.append(completion["event_id"])
-            assert receiver(completion) is None  # Require commit acknowledgement.
+            assert deliver_completion(completion) is None  # Require acknowledgement.
             completion_committed.append(completion["event_id"])
             expected_events.append(expected_completion)
             if final_policy_outcome == "allow_lost_ack":
@@ -2455,7 +2517,7 @@ def test_post_start_binding_result_cardinality(
     # Expect one call with the independently established saved item.
     expected_calls = (
         [original_binding["item_id"]]
-        if final_policy_outcome in ("allow", "allow_lost_ack")
+        if final_policy_outcome in ("allow", "allow_lost_ack", "allow_rollback")
         else []
     )
     if final_policy_outcome is not None:
@@ -2471,6 +2533,19 @@ def test_post_start_binding_result_cardinality(
                 dispatch_after_final_policy()  # Require the injected fault.
             assert receipt_failure.value is acknowledgement_fault
             assert len(expected_events) == 2  # Preserve committed completion.
+        elif final_policy_outcome == "allow_rollback":
+            with pytest.raises(RuntimeError) as rollback_failure:
+                dispatch_after_final_policy()
+            assert rollback_failure.value is rollback_fault
+            assert rollback_phases == [
+                "connected",
+                "insert_returned",
+                "rollback_returned",
+                "close_returned",
+            ]
+            assert len(rollback_connections) == 1
+            assert rollback_connections[0].closed
+            assert expected_events == [original_start]  # No completion survived.
         else:
             final_decision, dispatch_outcome = dispatch_after_final_policy()
             if final_policy_outcome == "allow":
@@ -2487,9 +2562,13 @@ def test_post_start_binding_result_cardinality(
     original_comparison = comparison_passed  # Inspection must not recompute equality.
     original_checked = checked_binding  # No later inspection copy may replace it.
     assert simulator_calls == expected_calls  # Verify the actual simulator calls.
-    expected_completion_ids = [event["event_id"] for event in expected_events[1:]]
+    expected_completion_ids = (
+        [f"61000000-0000-4000-8000-{case_index:012d}"] if expected_calls else []
+    )
     assert completion_entries == expected_completion_ids  # No delivery retry.
-    assert completion_committed == expected_completion_ids  # Receiver returned.
+    assert completion_committed == (
+        [] if final_policy_outcome == "allow_rollback" else expected_completion_ids
+    )  # A rolled-back delivery never returns normally.
     assert inspect_context(expected_events) == original_binding  # Read committed rows.
     with proof_connection(writer) as later_writer:  # Probe spent state, not a retry.
         assert claim(later_writer, approval_id, SECOND_EXECUTION) == 0  # Reject reuse.
@@ -2534,6 +2613,16 @@ def test_post_start_binding_result_cardinality(
             assert evaluation_failure.value is evaluator_fault
         elif final_policy_outcome == "allow_lost_ack":
             assert receipt_failure.value is acknowledgement_fault
+        elif final_policy_outcome == "allow_rollback":
+            assert rollback_failure.value is rollback_fault
+            assert rollback_phases == [
+                "connected",
+                "insert_returned",
+                "rollback_returned",
+                "close_returned",
+            ]
+            assert len(rollback_connections) == 1
+            assert rollback_connections[0].closed
         else:
             assert (final_decision, dispatch_outcome) == saved_final_result
     else:
@@ -2553,9 +2642,13 @@ def test_post_start_binding_result_cardinality(
     assert policy == original_policy and binding == original_binding  # No rewriting.
     assert start == original_start  # Original start remains evidence of intent only.
     assert simulator_calls == expected_calls  # Reconciliation adds no calls.
-    expected_completion_ids = [event["event_id"] for event in expected_events[1:]]
+    expected_completion_ids = (
+        [f"61000000-0000-4000-8000-{case_index:012d}"] if expected_calls else []
+    )
     assert completion_entries == expected_completion_ids  # No delivery retry.
-    assert completion_committed == expected_completion_ids  # Receiver returned.
+    assert completion_committed == (
+        [] if final_policy_outcome == "allow_rollback" else expected_completion_ids
+    )  # A rolled-back delivery never returns normally.
 
 
 def test_post_start_binding_reader_exception(
