@@ -161,4 +161,8 @@ VALUES ('30000000-0000-4000-8000-000000000028', 'approved');
 INSERT INTO approval_consumption_proof.approvals (approval_id, state)
 VALUES ('30000000-0000-4000-8000-000000000029', 'approved');
 
+-- Reserve a separate approval for the completion close-report failure.
+INSERT INTO approval_consumption_proof.approvals (approval_id, state)
+VALUES ('30000000-0000-4000-8000-000000000030', 'approved');
+
 COMMIT;
