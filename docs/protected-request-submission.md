@@ -92,3 +92,13 @@ PostgreSQL acceptance connections to independently read exact captured rows,
 check no approval/execution records, and exercise duplicate IDs and a real close
 followed by an injected error after commit. It skips without those connections.
 The existing acceptance runner discovers both files automatically.
+
+
+The real-process controls in `tests/test_api_startup_process.py` also select the
+submission factory on a reserved loopback socket. They verify unauthenticated
+rejection, one successful submission, an independently read exact request and
+policy audit, unchanged approval/execution records, and bounded child cleanup.
+The database-backed control requires the existing isolated acceptance connections;
+a separate unauthenticated control runs without a database. These are disposable
+HTTP tests, not endpoint activation, deployment, or proof of simulator call counts
+inside another process.

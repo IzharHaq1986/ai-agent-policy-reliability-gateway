@@ -143,8 +143,29 @@ def _preflight(startup_seconds: float, cleanup_seconds: float) -> None:
         signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL
         or threading.active_count() != 1
     ):
-        # No competing reaper or launch thread.
-        raise HandoffError("UNSAFE_CHILD_OWNERSHIP")
+        # Record bounded ownership evidence without changing the rejection.
+        failure = HandoffError("UNSAFE_CHILD_OWNERSHIP")
+        failure.add_note(
+            "CHILD_OWNERSHIP_DIAGNOSTIC="
+            + json.dumps(
+                {
+                    "sigchld_is_default": (
+                        signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
+                    ),
+                    "active_thread_count": threading.active_count(),
+                    "threads": [
+                        {
+                            "name": thread.name[:80],
+                            "daemon": thread.daemon,
+                            "alive": thread.is_alive(),
+                        }
+                        for thread in threading.enumerate()[:16]
+                    ],
+                },
+                sort_keys=True,
+            )
+        )
+        raise failure  # Preserve the original rejection and exact message.
 
 
 def _start_reference(pid: int) -> int:

@@ -11,6 +11,7 @@ import time  # Bound startup polling using a monotonic clock.
 from contextlib import contextmanager  # Guarantee server cleanup after each case.
 from http.client import HTTPConnection  # Send real HTTP without proxy configuration.
 from pathlib import Path  # Locate the repository source directory.
+from uuid import UUID  # Check the server-generated request reference.
 
 import psycopg  # Inspect the explicitly configured isolated database.
 import pytest  # Supply fixtures, cases, and bounded test failures.
@@ -57,7 +58,9 @@ def stored_events(reader):  # Capture evidence in the dedicated serial test data
     return {row["event_id"]: row for row in rows}  # Preserve contents for comparison.
 
 
-def request(port, token=None, payload=None, timeout=5):  # Make one bounded HTTP call.
+def request(
+    port, token=None, payload=None, timeout=5, *, path="/v1/policy/evaluate"
+):  # Make one bounded call to a test-selected local route.
     connection = HTTPConnection("127.0.0.1", port, timeout=timeout)  # Avoid proxies.
     headers = {"Content-Type": "application/json"}  # Use the existing JSON interface.
     if token is not None:  # Permit unauthenticated readiness and rejection checks.
@@ -65,19 +68,26 @@ def request(port, token=None, payload=None, timeout=5):  # Make one bounded HTTP
     try:  # Close the connection on success and failure.
         connection.request(
             "POST",
-            "/v1/policy/evaluate",
+            path,  # Preserve the default policy route.
             body=json.dumps(payload if payload is not None else {}),
             headers=headers,
         )  # Send a real request to the existing route.
         response = connection.getresponse()  # Wait within the socket timeout.
-        body = response.read()  # Consume the small response before closing.
+        body = response.read(
+            4097
+        )  # Bound captured bytes even if the response regresses.
+        assert (
+            len(body) <= 4096
+        )  # Reject an oversized response rather than truncating it.
         return response.status, json.loads(body)  # Return only the HTTP result.
     finally:  # Release the HTTP socket even if decoding or delivery fails.
         connection.close()
 
 
 @contextmanager
-def running_server(conninfo):  # Own one server process for one test case.
+def running_server(
+    conninfo, *, request_conninfo=None, adapter_version=None
+):  # Own a server, with submission enabled only by explicit test configuration.
     token = secrets.token_urlsafe(32)  # Create an independent synthetic credential.
     environment = {
         "PATH": os.environ.get("PATH", os.defpath),  # Allow installed runtime helpers.
@@ -85,6 +95,12 @@ def running_server(conninfo):  # Own one server process for one test case.
         "GATEWAY_API_TOKEN": token,  # Keep the credential out of process arguments.
         "GATEWAY_AUDIT_CONNINFO": conninfo,  # Supply verified test database settings.
     }  # Exclude inherited gateway, Python, proxy, and libpq configuration.
+    factory = "gateway.api_startup:create_postgresql_app"  # Preserve existing callers.
+    if request_conninfo is not None:  # Select only the separately approved factory.
+        assert isinstance(adapter_version, str)  # Require an explicit test version.
+        environment["GATEWAY_REQUEST_CONNINFO"] = request_conninfo
+        environment["GATEWAY_REQUEST_ADAPTER_VERSION"] = adapter_version
+        factory = "gateway.request_submission_startup:create_request_submission_app"
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))  # Reserve an operating-system-selected port.
         listener.listen(128)  # Prepare the reserved socket for the child server.
@@ -95,7 +111,7 @@ def running_server(conninfo):  # Own one server process for one test case.
                     sys.executable,
                     "-m",
                     "uvicorn",  # Run the installed real server.
-                    "gateway.api_startup:create_postgresql_app",  # Load actual code.
+                    factory,  # Load the actual selected factory.
                     "--factory",
                     "--app-dir",
                     str(ROOT / "src"),  # Match startup wiring.
@@ -248,3 +264,137 @@ def test_real_server_requires_audit_connection(change):
         assert conninfo not in encoded  # Do not expose connection configuration.
         assert "synthetic_unavailable_audit" not in encoded  # Hide database names.
         assert "synthetic_audit_writer" not in encoded  # Hide configured role names.
+
+
+# These checks cover the separately selected submission factory over a real socket.
+def test_real_submission_server_rejects_unauthenticated_without_database():
+    conninfo = (
+        "host=127.0.0.1 hostaddr=127.0.0.1 port=1 "
+        "dbname=synthetic_unavailable user=synthetic_writer sslmode=disable"
+    )  # Valid syntax; authentication rejection must not require a database.
+    with running_server(
+        conninfo, request_conninfo=conninfo, adapter_version="fixture-http-smoke-v1"
+    ) as (port, _):
+        status, body = request(port, payload=payload(), path="/v1/requests")
+    assert status == 401  # A real server must authenticate before storage access.
+    assert body == {"error": {"code": "UNAUTHENTICATED"}}
+
+
+def test_real_submission_server_commits_exact_request(database):
+    audit_writer, audit_reader = database  # Reuse verified isolated audit identities.
+    request_writer = os.environ.get("GATEWAY_TEST_APPROVAL_REQUEST_WRITER_DSN")
+    request_reader = os.environ.get("GATEWAY_TEST_APPROVAL_REQUEST_READER_DSN")
+    assert request_writer and request_reader, "Isolated request connections required"
+    for conninfo, role in (
+        (request_writer, "gateway_approval_request_writer"),
+        (request_reader, "gateway_approval_request_reader"),
+    ):
+        with psycopg.connect(conninfo, connect_timeout=5) as connection:
+            assert connection.execute(
+                "SELECT current_database(), current_user"
+            ).fetchone() == ("gateway_audit_test", role)
+
+    def saved_requests():  # Inspect through an independent protected reader connection.
+        with psycopg.connect(request_reader, connect_timeout=5) as connection:
+            connection.execute("SET LOCAL statement_timeout = '5s'")
+            rows = connection.execute(
+                "SELECT request_id, request_schema_version, requester_actor_id, "
+                "principal_id, tool, operation, item_id, "
+                "policy_version, adapter_version "
+                "FROM gateway_approval.requests ORDER BY request_id"
+            ).fetchall()
+        return {row[0]: row for row in rows}
+
+    def lifecycle_and_execution():  # Preserve complete existing rows, not just counts.
+        records = {}
+        for conninfo, schema, tables in (
+            (
+                request_reader,
+                "gateway_approval",
+                (
+                    ("approvals", "approval_id"),
+                    ("lifecycle_events", "event_id"),
+                    ("policy_event_request_links", "policy_event_id"),
+                ),
+            ),
+            (
+                audit_reader,
+                "gateway_audit",
+                (
+                    ("request_bindings", "policy_event_id"),
+                    ("execution_events", "event_id"),
+                ),
+            ),
+        ):
+            with psycopg.connect(conninfo, connect_timeout=5) as connection:
+                connection.execute("SET LOCAL statement_timeout = '5s'")
+                for (
+                    table,
+                    key,
+                ) in tables:  # All SQL identifiers are fixed test constants.
+                    records[(schema, table)] = connection.execute(
+                        f"SELECT * FROM {schema}.{table} ORDER BY {key}"
+                    ).fetchall()
+        return records
+
+    before_requests = saved_requests()
+    before_events = stored_events(audit_reader)
+    before_other = lifecycle_and_execution()
+    with running_server(
+        audit_writer,
+        request_conninfo=request_writer,
+        adapter_version="fixture-http-smoke-v1",
+    ) as (port, token):
+        status, body = request(port, payload=payload(), path="/v1/requests")
+        assert status == 401 and body == {"error": {"code": "UNAUTHENTICATED"}}
+        assert (
+            saved_requests() == before_requests
+        )  # Include readiness probes in this check.
+        assert stored_events(audit_reader) == before_events
+        assert lifecycle_and_execution() == before_other
+
+        status, receipt = request(port, token, payload(), path="/v1/requests")
+        assert status == 201  # Send the authenticated submission once; never retry it.
+        assert set(receipt) == {"request_id", "status", "execution_status"}
+        request_id = receipt["request_id"]
+        assert type(request_id) is str
+        identifier = UUID(request_id)
+        assert identifier.version == 4 and str(identifier) == request_id
+        assert receipt["status"] == "stored"
+        assert receipt["execution_status"] == "not_executed"
+
+        after_requests = saved_requests()
+        assert after_requests == {
+            **before_requests,
+            request_id: (
+                request_id,
+                1,
+                "reliability-reader",
+                "reliability-reader",
+                "fixture_store",
+                "READ_ITEM",
+                42,
+                "policy-core-v1",
+                "fixture-http-smoke-v1",
+            ),
+        }  # Require exactly one matching insertion with previous records unchanged.
+        assert request_id not in before_requests
+        after_events = stored_events(audit_reader)
+        assert all(
+            after_events.get(key) == value for key, value in before_events.items()
+        )
+        added = set(after_events) - set(before_events)
+        assert len(added) == 1
+        event = after_events[added.pop()]
+        assert validate_audit_event(event) == event
+        assert event["principal_id"] == "reliability-reader"
+        assert event["decision"] == "ALLOW" and event["reason_code"] == "POLICY_ALLOW"
+        assert event["policy_version"] == "policy-core-v1"
+        assert event["execution_status"] == "not_executed"
+        assert token not in json.dumps(event)
+        assert lifecycle_and_execution() == before_other
+
+    # The context has stopped and reaped the owned server before reconciliation.
+    assert saved_requests() == after_requests
+    assert stored_events(audit_reader) == after_events
+    assert lifecycle_and_execution() == before_other
